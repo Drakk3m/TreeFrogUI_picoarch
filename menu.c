@@ -1,5 +1,6 @@
 #include <sys/stat.h>
 #include "core.h"
+#include "ra_lab.h"
 #include "main.h"
 #include "menu.h"
 #include "menu_font.h"
@@ -896,6 +897,7 @@ static int main_menu_handler(int id, int keys)
 		return menu_loop_savestate(1);
 	case MA_MAIN_RESET_GAME:
 		current_core.retro_reset();
+		ra_lab_discontinuity();
 		return 1;
 	case MA_MAIN_EXIT:
 		should_quit = 1;

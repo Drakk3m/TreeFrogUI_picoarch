@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include "cheat.h"
 #include "core.h"
+#include "ra_lab.h"
 #include "libpicofe/input.h"
 #include "main.h"
 #include "options.h"
@@ -205,6 +206,7 @@ int pa_state_read(void) {
 		goto error;
 	}
 
+	ra_lab_discontinuity();
 	ret = 0;
 error:
 	if (state)
@@ -609,14 +611,32 @@ static void pa_video_refresh(const void *data, unsigned width, unsigned height, 
 }
 
 static void pa_audio_sample(int16_t left, int16_t right) {
+	if (ra_lab_notification()) ra_lab_mix(&left, &right, (unsigned)sample_rate);
 	const struct audio_frame frame = { .left = left, .right = right };
 	if (!should_quit && enable_audio)
 		plat_sound_write(&frame, 1);
 }
 
 static size_t pa_audio_sample_batch(const int16_t *data, size_t frames) {
-	if (!should_quit && enable_audio)
-		plat_sound_write((const struct audio_frame *)data, frames);
+	if (!should_quit && enable_audio) {
+        if (!ra_lab_notification()) {
+            plat_sound_write((const struct audio_frame *)data, frames);
+        } else {
+            struct audio_frame mixed[128];
+            for (size_t offset = 0; offset < frames;) {
+                size_t count = frames - offset;
+                if (count > 128) count = 128;
+                for (size_t i = 0; i < count; i++) {
+                    int16_t l = data[2 * (offset + i)];
+                    int16_t r = data[2 * (offset + i) + 1];
+                    ra_lab_mix(&l, &r, (unsigned)sample_rate);
+                    mixed[i] = (struct audio_frame){.left = l, .right = r};
+                }
+                plat_sound_write(mixed, count);
+                offset += count;
+            }
+        }
+    }
 	return frames;
 }
 
@@ -879,6 +899,7 @@ int core_load_content(struct content *content) {
 		#endif
 		goto finish;
 	}
+	ra_lab_open(core_path, game_info.data, game_info.size, game_info.path);
 	DBG("DBG M5c: retro_load_game returned\n");
 	#ifdef PLATFORM_SF3000
 	fprintf(stderr, "TFDBG core_load_content done\n");
@@ -956,6 +977,7 @@ void core_apply_cheats(struct cheats *cheats) {
 }
 
 void core_unload_content(void) {
+	ra_lab_close();
 	sram_write();
 
 	cheats_free(cheats);
