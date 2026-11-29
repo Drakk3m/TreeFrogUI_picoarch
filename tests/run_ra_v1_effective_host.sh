@@ -23,6 +23,8 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
         return json.loads(archive.read(paths[0]))["payload"]
     definition = doc("/definitions/v1/")
     metadata = doc("/metadata/v1/")
+    scope = doc("/progress/v1/")["scope"]
+    archive.extractall("reference")
     raw = archive.read(next(name for name in archive.namelist() if name.endswith(".nes")))
 
 assert sum(a["points"] for a in metadata["achievements"]) == 36
@@ -43,20 +45,33 @@ for name, rom in (("original", raw), ("variant", variant)):
         "R36SX-LAB-DEF 1\nr36sx-lab\nNES\n" + digest + "\n" +
         "".join(a["condition"] + "\n" for a in definition["achievements"])
     )
+canonical_scope = json.dumps(scope, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 source = pathlib.Path(sys.argv[2]).read_text()
 source = source.replace('#include "ra_lab.h"', '''#include "ra_lab.h"
 #include "ra_v1_nes.h"
 #include "ra_v1_snapshot.h"
+#include "ra_v1_progress.h"
 static struct ra_v1_trigger definitions[] = {
 ''' + "\n".join(lines) + '''
 };
 static unsigned received;
+static struct ra_v1_progress local_progress = {.directory = -1};
+static const char scope_json[] = ''' + json.dumps(canonical_scope) + ''';
+static void capture_slot(const char *slot, const char *copy) {
+    assert(linkat(local_progress.directory, slot, local_progress.directory, copy, 0) == 0);
+}
 static bool capture_unlock(void *unused, const char *id) {
     (void)unused;
     unsigned bit = 1u << (id[0] - '1');
     assert(!(received & bit));
     received |= bit;
-    return true; /* Test sink only. */
+    if (local_progress.directory < 0) return true; /* Variant test sink. */
+    assert(ra_v1_progress_unlock(&local_progress, id) == RA_V1_WRITE_DURABLE);
+    if (local_progress.generation == 2) {
+        capture_slot("a.json", "partial-a");
+        capture_slot("b.json", "partial-b");
+    }
+    return true;
 }''')
 source = source.replace("size_t size = load_rom(argv[2]);", "(void)load_rom(argv[2]);")
 start = source.index("    struct retro_game_info game =")
@@ -72,6 +87,16 @@ source = source[:start] + '''    struct ra_v1_snapshot snapshot;
                         RA_V1_MEASURED | RA_V1_RESET_IF;
     assert(!ra_lab_open_v1("wrong-core", 2048, definitions, COUNT, features, capture_unlock, NULL));
     assert(!ra_lab_open_v1(approved, 2049, definitions, COUNT, features, capture_unlock, NULL));
+    const char *ids[COUNT];
+    for (size_t i = 0; i < COUNT; ++i) ids[i] = definitions[i].id;
+    if (!strcmp(argv[2], "original.nes")) {
+        assert(mkdir("progress", 0700) == 0);
+        int directory = open("progress", O_DIRECTORY | O_RDONLY);
+        assert(directory >= 0);
+        assert(ra_v1_progress_create(&local_progress, directory, scope_json, ids, COUNT)
+               == RA_V1_WRITE_DURABLE);
+        capture_slot("a.json", "initial-a");
+    }
     assert(ra_lab_open_v1(approved, get_memory_size(RETRO_MEMORY_SYSTEM_RAM),
                           definitions, COUNT, features, capture_unlock, NULL));
 ''' + source[end:]
@@ -82,6 +107,10 @@ source = source.replace("    ra_lab_close();\n    ram = NULL;", """    ra_lab_di
     ra_lab_close();
     ram = NULL;""")
 source = source.replace("    unload_game();", '''    assert(received == 63);
+    if (local_progress.directory >= 0) {
+        assert(local_progress.generation == COUNT);
+        close(local_progress.directory);
+    }
     unload_game();
     ra_v1_snapshot_close(&snapshot);''')
 pathlib.Path("effective-host.c").write_text(source)
@@ -91,7 +120,7 @@ cc -g -O1 -Wall -Wextra -fsanitize=address,undefined -no-pie \
     -I"$ssl" -I"$root" -I"$root/libretro-common/include" -I"$root/libpicofe" \
     -I"$rc/include" -I"$rc/src/rhash" -DRA_LAB_HOST \
     effective-host.c "$root/ra_v1_snapshot.c" "$root/ra_v1_nes.c" "$root/ra_lab.c" \
-    "$root/libpicofe/fonts.c" "$rc"/src/rcheevos/*.c "$rc"/src/rc_compat.c \
+    "$root/ra_v1_progress.c" "$root/ra_v1_slots.c" "$root/libpicofe/fonts.c" "$rc"/src/rcheevos/*.c "$rc"/src/rc_compat.c \
     "$rc"/src/rc_util.c "$rc"/src/rhash/*.c -lm -ldl -l:libcrypto.so.3 -o effective-host
 export UBSAN_OPTIONS=halt_on_error=1
 for rom in original variant; do

@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "ra_v1_slots.h"
+#include "ra_v1_limits.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -11,7 +12,7 @@
 enum ra_v1_write_result ra_v1_replace_slot(int dir, char slot,
                                             const void *json, size_t bytes)
 {
-    if ((slot != 'a' && slot != 'b') || !json || !bytes || bytes > 192u * 1024u)
+    if ((slot != 'a' && slot != 'b') || !json || !bytes || bytes > RA_V1_DOCUMENT_BYTES)
         return RA_V1_WRITE_FAILED;
     if (fsync(dir) != 0) return RA_V1_WRITE_FAILED;
 

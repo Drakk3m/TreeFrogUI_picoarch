@@ -22,7 +22,7 @@
 #define F_SEAL_WRITE 0x0008
 #endif
 
-#define CONTENT_LIMIT (256u * 1024u * 1024u)
+#include "ra_v1_limits.h"
 
 #if defined(SYS_memfd_create)
 static bool copy_bytes(int input, int output)
@@ -36,7 +36,7 @@ static bool copy_bytes(int input, int output)
             if (errno == EINTR) continue;
             return false;
         }
-        if ((size_t)count > CONTENT_LIMIT - total) return false;
+        if ((size_t)count > RA_V1_CONTENT_BYTES - total) return false;
         total += (size_t)count;
         size_t offset = 0;
         while (offset < (size_t)count) {
@@ -85,7 +85,7 @@ bool ra_v1_snapshot_open(const char *source, struct ra_v1_snapshot *snapshot)
     if (input < 0) return false;
     struct stat before;
     bool regular = fstat(input, &before) == 0 && S_ISREG(before.st_mode) &&
-                   before.st_size > 0 && (uintmax_t)before.st_size <= CONTENT_LIMIT;
+                   before.st_size > 0 && (uintmax_t)before.st_size <= RA_V1_CONTENT_BYTES;
     int memory = regular ? (int)syscall(SYS_memfd_create, "r36sx-ra", memfd_flags) : -1;
     bool copied = memory >= 0 && copy_bytes(input, memory);
     close(input);

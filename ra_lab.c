@@ -48,9 +48,9 @@ static const struct ra_v1_trigger *general;
 static size_t general_count;
 static ra_v1_unlock_callback general_save;
 static void *general_context;
-static bool general_seen[128], general_durable[128];
+static bool general_seen[RA_V1_ACHIEVEMENTS], general_durable[RA_V1_ACHIEVEMENTS];
 static unsigned warmup, head, size;
-static unsigned queue[COUNT];
+static unsigned queue[RA_V1_POPUP_QUEUE];
 enum { SLIDE_MS = 220, POPUP_MS = 2250 };
 static uint64_t popup_end;
 static unsigned tone_sample;
@@ -146,7 +146,7 @@ static void unlock(const rc_runtime_event_t *event) {
         general_durable[index] = general_save(general_context, general[index].id);
         fprintf(stderr, "RA-V1: %s [%s]\n", general[index].id,
                 general_durable[index] ? "local saved" : "local pending");
-        if (size < COUNT) queue[(head + size++) % COUNT] = (unsigned)index;
+        if (size < RA_V1_POPUP_QUEUE) queue[(head + size++) % RA_V1_POPUP_QUEUE] = (unsigned)index;
         return;
     }
     if (event->id > COUNT) return;
@@ -156,7 +156,7 @@ static void unlock(const rc_runtime_event_t *event) {
     if (save_progress(durable | bit)) durable |= bit;
     fprintf(stderr, "RA-LAB: %s [%s]\n", popup_titles[index],
             durable & bit ? "local saved" : "local unsaved");
-    if (size < COUNT) queue[(head + size++) % COUNT] = index;
+    if (size < RA_V1_POPUP_QUEUE) queue[(head + size++) % RA_V1_POPUP_QUEUE] = index;
 }
 
 static bool lines_match(void) {
@@ -236,7 +236,7 @@ bool ra_lab_open_v1(const char *verified_core_digest, size_t ram_size,
         const struct ra_v1_trigger *trigger = &ordered[i];
         if (!trigger->id || !trigger->condition || !trigger->title ||
             (i && strcmp(ordered[i - 1].id, trigger->id) >= 0)) return false;
-        size_t length = strnlen(trigger->condition, 1025);
+        size_t length = strnlen(trigger->condition, RA_V1_CONDITION_BYTES + 1);
         size_t bytes = ra_v1_nes_trigger_size(trigger->condition, length, features);
         if (!bytes || bytes > RA_V1_NES_SET_BUDGET - allocation) return false;
         allocation += bytes;
@@ -293,7 +293,7 @@ void ra_lab_tick(const void *ram, size_t bytes) {
     if (!size) return;
     uint64_t now = ticks_ms();
     if (popup_end && popup_end <= now) {
-        head = (head + 1) % COUNT;
+        head = (head + 1) % RA_V1_POPUP_QUEUE;
         --size;
         popup_end = 0;
     }

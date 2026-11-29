@@ -75,7 +75,7 @@ size_t ra_v1_nes_trigger_size(const char *condition, size_t length,
 {
     const unsigned supported = RA_V1_BYTE | RA_V1_DELTA | RA_V1_MEASURED |
                                RA_V1_RESET_IF | RA_V1_HITCOUNT;
-    char text[1025];
+    char text[RA_V1_CONDITION_BYTES + 1];
     if (!condition || !length || length >= sizeof text ||
         (declared_features & ~supported) || memchr(condition, '\0', length))
         return 0;
@@ -85,7 +85,7 @@ size_t ra_v1_nes_trigger_size(const char *condition, size_t length,
     const char *cursor = text;
     unsigned features = RA_V1_BYTE;
 
-    for (unsigned terms = 0; terms < 32; ++terms) {
+    for (unsigned terms = 0; terms < RA_V1_NES_TERMS; ++terms) {
         if (strncmp(cursor, "M:", 2) == 0) {
             features |= RA_V1_MEASURED;
             cursor += 2;
@@ -100,13 +100,13 @@ size_t ra_v1_nes_trigger_size(const char *condition, size_t length,
             features |= RA_V1_HITCOUNT;
             ++cursor;
             if (*cursor < '1' || *cursor > '9' ||
-                !decimal(&cursor, 4, 9999) || *cursor++ != '.')
+                !decimal(&cursor, 4, RA_V1_NES_HITS) || *cursor++ != '.')
                 return 0;
         }
         if (features & ~declared_features) return 0;
         if (!*cursor) {
             int size = rc_trigger_size(text);
-            return size > 0 && size <= 4096 ? (size_t)size : 0;
+            return size > 0 && (unsigned)size <= RA_V1_NES_TRIGGER_BYTES ? (size_t)size : 0;
         }
         if (*cursor++ != '_') return 0;
     }
