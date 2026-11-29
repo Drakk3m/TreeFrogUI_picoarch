@@ -1208,10 +1208,7 @@ int main(int argc, char **argv) {
 				DBG("DBG retro_run begin pid=%d n=%u core=%s quit=%d\n", getpid(), sf_run_n + 1, core_name, should_quit);
 			++sf_run_n;
 			#endif
-			current_core.retro_run();
-			if (ra_lab_active())
-				ra_lab_tick(current_core.retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM),
-				            current_core.retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM));
+			core_run_forward_frame();
 			/* capture every REWIND_INTERVAL frames — per-frame serialize is too
 			 * heavy (chops audio) and drains the ring too fast. */
 			if (g_rw_buf && (++rw_fc % REWIND_INTERVAL) == 0)

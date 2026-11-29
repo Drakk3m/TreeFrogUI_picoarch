@@ -10,6 +10,12 @@
 #include "cheat.h"
 #include "core.h"
 #include "ra_lab.h"
+#include "ra_v1_launch.h"
+#include "ra_v1_nes.h"
+#include "ra_v1_snapshot.h"
+#ifndef RA_V1_SD_ROOT
+#define RA_V1_SD_ROOT "/mnt/sdcard"
+#endif
 #include "libpicofe/input.h"
 #include "main.h"
 #include "options.h"
@@ -39,6 +45,46 @@ static char save_dir[MAX_PATH];
 static char system_dir[MAX_PATH];
 static struct retro_disk_control_ext_callback disk_control_ext;
 static struct retro_frame_time_callback frame_time_cb_info;
+static struct ra_v1_package *ra_v1_package;
+static struct ra_v1_snapshot ra_v1_content = { .fd = -1 };
+
+static struct ra_v1_snapshot ra_v1_core = { .fd = -1 };
+
+void *core_load_library(const char *path, int flags)
+{
+    ra_v1_snapshot_close(&ra_v1_core);
+    const char *name = strrchr(path, '/');
+    name = name ? name + 1 : path;
+    if (!strcmp(name, "fceumm_libretro.so") &&
+        ra_v1_snapshot_open(path, &ra_v1_core)) {
+        if (ra_v1_nes_provider(ra_v1_core.sha256, 7, RA_V1_NES_RAM_SIZE)) {
+            void *handle = dlopen(ra_v1_core.path, flags);
+            if (handle) {
+                fprintf(stderr, "RA-V1: loaded approved FCEUmm binary from verified snapshot\n");
+                return handle;
+            }
+        } else {
+            fprintf(stderr, "RA-V1: installed FCEUmm digest is unapproved\n");
+        }
+        ra_v1_snapshot_close(&ra_v1_core);
+    }
+    return dlopen(path, flags);
+}
+
+void core_close_library(void *handle)
+{
+    if (handle) dlclose(handle);
+    ra_v1_snapshot_close(&ra_v1_core);
+}
+
+static void ra_v1_release_content(void)
+{
+    if (ra_v1_package) {
+        ra_v1_package_free(ra_v1_package);
+        ra_v1_package = NULL;
+    }
+    ra_v1_snapshot_close(&ra_v1_content);
+}
 
 static uint32_t buttons = 0;
 int current_pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
@@ -785,13 +831,13 @@ int core_open(const char *corefile, const char *tag_name) {
 
 	memset(&current_core, 0, sizeof(current_core));
 	memset(&frame_time_cb_info, 0, sizeof(frame_time_cb_info));
-	current_core.handle = dlopen(corefile, RTLD_NOW | RTLD_GLOBAL);
+	current_core.handle = core_load_library(corefile, RTLD_NOW | RTLD_GLOBAL);
 	/* Most cores are pure C. Only pay for libstdc++ when an incorrectly linked
 	 * C++ core (for example old Nestopia builds) actually needs the workaround. */
 	if (!current_core.handle) {
 		dlerror();
 		if (dlopen("libstdc++.so.6", RTLD_NOW | RTLD_GLOBAL))
-			current_core.handle = dlopen(corefile, RTLD_NOW | RTLD_GLOBAL);
+			current_core.handle = core_load_library(corefile, RTLD_NOW | RTLD_GLOBAL);
 	}
 
 	if (!current_core.handle) {
@@ -892,14 +938,37 @@ int core_load_content(struct content *content) {
 	#ifdef PLATFORM_SF3000
 	fprintf(stderr, "TFDBG core_load_content begin path=%s\n", game_info.path ? game_info.path : "(null)");
 	#endif
-	if (!current_core.retro_load_game(&game_info)) {
+	/* Resolve the original locator, but hash and hand off the effective bytes. */
+	ra_lab_close();
+	ra_v1_release_content();
+	const char *ordinary_path = game_info.path;
+	if (ra_v1_core.fd >= 0 && ordinary_path && !game_info.data &&
+	    ra_v1_snapshot_open(ordinary_path, &ra_v1_content)) {
+		ra_v1_package = ra_v1_package_open(RA_V1_SD_ROOT, content->path,
+			ra_v1_content.sha256);
+		if (ra_v1_package) game_info.path = ra_v1_content.path;
+		else ra_v1_snapshot_close(&ra_v1_content);
+	}
+	bool loaded = current_core.retro_load_game(&game_info);
+	if (!loaded && ra_v1_package) {
+		ra_v1_release_content();
+		game_info.path = ordinary_path;
+		loaded = current_core.retro_load_game(&game_info);
+	}
+	if (!loaded) {
 		PA_ERROR("Couldn't load content\n");
-	#ifdef PLATFORM_SF3000
-		fprintf(stderr, "TFDBG core_load_content failed\n");
-		#endif
 		goto finish;
 	}
-	ra_lab_open(core_path, game_info.data, game_info.size, game_info.path);
+	if (ra_v1_package) {
+		const bool ram = current_core.retro_get_memory_data &&
+			current_core.retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+		size_t bytes = ram && current_core.retro_get_memory_size
+			? current_core.retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM) : 0;
+		if (!ra_v1_package_activate(ra_v1_package, ra_v1_core.sha256, bytes))
+			PA_WARN("RA-V1: live provider or evaluator unavailable\n");
+	} else {
+		ra_lab_open(core_path, game_info.data, game_info.size, game_info.path);
+	}
 	DBG("DBG M5c: retro_load_game returned\n");
 	#ifdef PLATFORM_SF3000
 	fprintf(stderr, "TFDBG core_load_content done\n");
@@ -984,6 +1053,7 @@ void core_unload_content(void) {
 	cheats = NULL;
 
 	current_core.retro_unload_game();
+	ra_v1_release_content();
 	content_free(content);
 	content = NULL;
 }
@@ -1018,7 +1088,15 @@ void core_unload(void) {
 	options_free();
 
 	if (current_core.handle) {
-		dlclose(current_core.handle);
+		core_close_library(current_core.handle);
 		current_core.handle = NULL;
 	}
+}
+
+void core_run_forward_frame(void)
+{
+	current_core.retro_run();
+	if (ra_lab_active())
+		ra_lab_tick(current_core.retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM),
+			    current_core.retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM));
 }
