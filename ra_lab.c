@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ra_lab.h"
+#include "ra_v1_nes.h"
 #include "rc_runtime.h"
 #include "rc_runtime_types.h"
 #include "rc_error.h"
@@ -39,11 +40,15 @@ static const char *const popup_titles[] = {
     "Monster Hunter", "Untouchable", "Laboratory Master"
 };
 enum { COUNT = 6, NES_RAM_SIZE = 2048, ROM_MAX = 65536 };
-static const unsigned points[COUNT] = {1,5,5,5,10,10};
 static char identity[65];
 static unsigned durable, emitted;
 static rc_runtime_t runtime;
 static bool active;
+static const struct ra_v1_trigger *general;
+static size_t general_count;
+static ra_v1_unlock_callback general_save;
+static void *general_context;
+static bool general_seen[128], general_durable[128];
 static unsigned warmup, head, size;
 static unsigned queue[COUNT];
 enum { SLIDE_MS = 220, POPUP_MS = 2250 };
@@ -59,6 +64,10 @@ static uint32_t peek(uint32_t address, uint32_t bytes, void *userdata) {
 }
 static int address_valid(uint32_t address) {
     return address >= 0x10 && address <= 0x18;
+}
+
+static int general_address_valid(uint32_t address) {
+    return address < RA_V1_NES_RAM_SIZE;
 }
 
 static bool save_progress(unsigned mask) {
@@ -129,8 +138,18 @@ static uint64_t ticks_ms(void) {
 }
 
 static void unlock(const rc_runtime_event_t *event) {
-    if (event->type != RC_RUNTIME_EVENT_ACHIEVEMENT_TRIGGERED ||
-        event->id < 1 || event->id > COUNT) return;
+    if (event->type != RC_RUNTIME_EVENT_ACHIEVEMENT_TRIGGERED || !event->id) return;
+    if (general) {
+        size_t index = event->id - 1;
+        if (index >= general_count || general_seen[index]) return;
+        general_seen[index] = true;
+        general_durable[index] = general_save(general_context, general[index].id);
+        fprintf(stderr, "RA-V1: %s [%s]\n", general[index].id,
+                general_durable[index] ? "local saved" : "local pending");
+        if (size < COUNT) queue[(head + size++) % COUNT] = (unsigned)index;
+        return;
+    }
+    if (event->id > COUNT) return;
     unsigned index = event->id - 1, bit = 1u << index;
     if ((durable | emitted) & bit) return;
     emitted |= bit;
@@ -204,9 +223,52 @@ void ra_lab_open(const char *core, const void *data, size_t bytes, const char *l
     fprintf(stderr, "RA-LAB: loaded; durable mask %02x\n", durable);
 }
 
+bool ra_lab_open_v1(const char *verified_core_digest, size_t ram_size,
+                    const struct ra_v1_trigger *ordered, size_t count,
+                    unsigned features, ra_v1_unlock_callback save, void *context) {
+    ra_lab_close();
+    if (!ra_v1_nes_provider(verified_core_digest, 7, ram_size) || !ordered ||
+        !count || count > sizeof general_seen / sizeof general_seen[0] || !save)
+        return false;
+
+    size_t allocation = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const struct ra_v1_trigger *trigger = &ordered[i];
+        if (!trigger->id || !trigger->condition || !trigger->title ||
+            (i && strcmp(ordered[i - 1].id, trigger->id) >= 0)) return false;
+        size_t length = strnlen(trigger->condition, 1025);
+        size_t bytes = ra_v1_nes_trigger_size(trigger->condition, length, features);
+        if (!bytes || bytes > RA_V1_NES_SET_BUDGET - allocation) return false;
+        allocation += bytes;
+    }
+
+    rc_runtime_init(&runtime);
+    active = true;
+    for (size_t i = 0; i < count; ++i) {
+        if (!ordered[i].durable &&
+            rc_runtime_activate_achievement(&runtime, i + 1, ordered[i].condition, NULL, 0) != RC_OK) {
+            ra_lab_close();
+            return false;
+        }
+        general_seen[i] = ordered[i].durable;
+        general_durable[i] = ordered[i].durable;
+    }
+    rc_runtime_validate_addresses(&runtime, unlock, general_address_valid);
+    general = ordered;
+    general_count = count;
+    general_save = save;
+    general_context = context;
+    warmup = 6;
+    return true;
+}
+
 void ra_lab_close(void) {
     if (active) rc_runtime_destroy(&runtime);
     active = false;
+    general = NULL;
+    general_count = 0;
+    general_save = NULL;
+    general_context = NULL;
     durable = emitted = head = size = warmup = 0;
     popup_end = 0;
     tone_sample = 0;
@@ -220,8 +282,13 @@ void ra_lab_discontinuity(void) {
 
 void ra_lab_tick(const void *ram, size_t bytes) {
     if (!active) return;
+    if (general && (!ram || bytes != RA_V1_NES_RAM_SIZE)) {
+        fprintf(stderr, "RA-V1: live NES RAM no longer matches the provider\n");
+        ra_lab_close();
+        return;
+    }
     if (warmup) --warmup;
-    else if (ram && bytes == NES_RAM_SIZE && (durable | emitted) != 63)
+    else if (ram && bytes == NES_RAM_SIZE && (general || (durable | emitted) != 63))
         rc_runtime_do_frame(&runtime, unlock, peek, (void *)ram, NULL);
     if (!size) return;
     uint64_t now = ticks_ms();
@@ -244,17 +311,25 @@ bool ra_lab_notification(void) {
 
 static void text(uint16_t *pixels, int width, int x, int y,
                  const char *label, const unsigned char *font, uint16_t color) {
-    for (; *label && x < width; ++label, x += 8)
+    for (; *label && x < width; ++label, x += 8) {
+        unsigned char glyph = (unsigned char)*label;
+        if (glyph >= 128) glyph = '?';
         for (int row = 0; row < 8; row++)
             for (int column = 0; column < 8 && x + column < width; column++)
-                if (font[(unsigned char)*label * 8 + row] & (0x80 >> column))
+                if (font[glyph * 8 + row] & (0x80 >> column))
                     pixels[(y + row) * width + x + column] = color;
+    }
 }
 
 void ra_lab_draw(uint16_t *pixels, int width, int height, const unsigned char *font) {
     if (!ra_lab_notification() || width < 212 || height < 40) return;
     unsigned index = queue[head];
-    unsigned bit = 1u << index;
+    bool saved = general ? general_durable[index] : (durable & (1u << index)) != 0;
+    char label[32];
+    int capacity = (width - 40) / 8;
+    if (capacity >= (int)sizeof label) capacity = sizeof label - 1;
+    snprintf(label, sizeof label, "%.*s", capacity,
+             general ? general[index].title : popup_titles[index]);
     uint64_t now = ticks_ms();
     unsigned remaining = popup_end > now ? (unsigned)(popup_end - now) : 0;
     if (remaining > POPUP_MS) remaining = POPUP_MS;
@@ -262,7 +337,7 @@ void ra_lab_draw(uint16_t *pixels, int width, int height, const unsigned char *f
     unsigned phase = age < remaining ? age : remaining;
     if (phase > SLIDE_MS) phase = SLIDE_MS;
     unsigned inv = SLIDE_MS - phase;
-    int box_width = 40 + (int)strlen(popup_titles[index]) * 8;
+    int box_width = 40 + (int)strlen(label) * 8;
     int left = width - box_width +
         (int)((unsigned)box_width * inv * inv / (SLIDE_MS * SLIDE_MS));
     for (int y = 0; y < 32; y++) {
@@ -278,10 +353,10 @@ void ra_lab_draw(uint16_t *pixels, int width, int height, const unsigned char *f
         for (int x = 0; x < 20 && left + 9 + x < width; x++)
             if (x + y >= 5 && x + y < 34 && x - y < 15 && y - x < 15)
                 pixels[(y + 14) * width + left + 9 + x] =
-                    durable & bit ? badge_colors[index] : 0x7BEF;
-    char digit[2] = {(char)('1' + index), '\0'};
+                    saved ? badge_colors[index % COUNT] : 0x7BEF;
+    char digit[2] = {general ? '*' : (char)('1' + index), '\0'};
     text(pixels, width, left + 15, 20, digit, font, 0x0841);
-    text(pixels, width, left + 35, 20, popup_titles[index], font, 0xFFFF);
+    text(pixels, width, left + 35, 20, label, font, 0xFFFF);
 }
 
 static int16_t saturated(int value) {

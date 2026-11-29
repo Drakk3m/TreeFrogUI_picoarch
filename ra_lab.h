@@ -4,6 +4,19 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Caller owns the verified package through ra_lab_close(). The event
+ * callback queues an unlock and returns true only if already durable. */
+struct ra_v1_trigger {
+    const char *id;
+    const char *condition;
+    const char *title;
+    bool durable;
+};
+typedef bool (*ra_v1_unlock_callback)(void *context, const char *id);
+bool ra_lab_open_v1(const char *verified_core_digest, size_t ram_size,
+                    const struct ra_v1_trigger *ordered, size_t count,
+                    unsigned features, ra_v1_unlock_callback save, void *context);
+
 void ra_lab_open(const char *core, const void *data, size_t bytes, const char *loaded_path);
 void ra_lab_close(void);
 void ra_lab_discontinuity(void);
