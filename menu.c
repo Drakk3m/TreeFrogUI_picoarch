@@ -896,8 +896,7 @@ static int main_menu_handler(int id, int keys)
 	case MA_MAIN_LOAD_STATE:
 		return menu_loop_savestate(1);
 	case MA_MAIN_RESET_GAME:
-		current_core.retro_reset();
-		ra_lab_discontinuity();
+		core_reset_game();
 		return 1;
 	case MA_MAIN_EXIT:
 		should_quit = 1;

@@ -7,6 +7,8 @@
 #define RA_V1_CONTENT_BYTES (256u * 1024u * 1024u)
 #define RA_V1_ACHIEVEMENTS 128u
 #define RA_V1_CONDITION_BYTES 1024u
+#define RA_V1_PREP_BYTES (384u * 1024u)
+#define RA_V1_WORKER_STACK_BYTES (128u * 1024u)
 #define RA_V1_POPUP_QUEUE 6u
 
 #endif

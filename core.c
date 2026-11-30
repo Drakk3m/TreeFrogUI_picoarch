@@ -247,12 +247,11 @@ int pa_state_read(void) {
 		goto error;
 	}
 
-	if (!current_core.retro_unserialize(state, state_size)) {
+	if (!core_restore_state(state, state_size)) {
 		PA_ERROR("Error restoring save state\n", strerror(errno));
 		goto error;
 	}
 
-	ra_lab_discontinuity();
 	ret = 0;
 error:
 	if (state)
@@ -1099,4 +1098,22 @@ void core_run_forward_frame(void)
 	if (ra_lab_active())
 		ra_lab_tick(current_core.retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM),
 			    current_core.retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM));
+}
+
+bool core_restore_state(const void *data, size_t size)
+{
+	if (!current_core.retro_unserialize(data, size)) return false;
+	ra_lab_discontinuity();
+	return true;
+}
+
+void core_reset_game(void)
+{
+	current_core.retro_reset();
+	ra_lab_discontinuity();
+}
+
+void core_render_rewind_frame(void)
+{
+	current_core.retro_run();
 }

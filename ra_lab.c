@@ -48,6 +48,8 @@ static const struct ra_v1_trigger *general;
 static size_t general_count;
 static ra_v1_unlock_callback general_save;
 static void *general_context;
+static enum ra_v1_event_state (*general_status)(void *, const char *);
+static void *general_status_context;
 static bool general_seen[RA_V1_ACHIEVEMENTS], general_durable[RA_V1_ACHIEVEMENTS];
 static unsigned warmup, head, size;
 static unsigned queue[RA_V1_POPUP_QUEUE];
@@ -262,6 +264,12 @@ bool ra_lab_open_v1(const char *verified_core_digest, size_t ram_size,
     return true;
 }
 
+void ra_lab_set_status(enum ra_v1_event_state (*status)(void *, const char *), void *context)
+{
+    general_status = status;
+    general_status_context = context;
+}
+
 void ra_lab_close(void) {
     if (active) rc_runtime_destroy(&runtime);
     active = false;
@@ -269,6 +277,8 @@ void ra_lab_close(void) {
     general_count = 0;
     general_save = NULL;
     general_context = NULL;
+    general_status = NULL;
+    general_status_context = NULL;
     durable = emitted = head = size = warmup = 0;
     popup_end = 0;
     tone_sample = 0;
@@ -325,6 +335,12 @@ void ra_lab_draw(uint16_t *pixels, int width, int height, const unsigned char *f
     if (!ra_lab_notification() || width < 212 || height < 40) return;
     unsigned index = queue[head];
     bool saved = general ? general_durable[index] : (durable & (1u << index)) != 0;
+    enum ra_v1_event_state status = saved ? RA_V1_EVENT_DURABLE : RA_V1_EVENT_PENDING;
+    if (general && general_status)
+        status = general_status(general_status_context, general[index].id);
+    const uint16_t *badge = general ? general[index].badge_rgb565 : NULL;
+    uint16_t accent = status == RA_V1_EVENT_DURABLE ? 0x07E0 :
+                      status == RA_V1_EVENT_PENDING ? 0xFFE0 : 0xF9E0;
     char label[32];
     int capacity = (width - 40) / 8;
     if (capacity >= (int)sizeof label) capacity = sizeof label - 1;
@@ -346,16 +362,20 @@ void ra_lab_draw(uint16_t *pixels, int width, int height, const unsigned char *f
         int start = edge < 8 ? inset[edge] : 0;
         for (int x = start; x < box_width && left + x < width; x++)
             pixels[(y + 8) * width + left + x] =
-                edge == 0 || x == start ? 0xB67E : 0x18E7;
+                edge == 0 || x == start ? (general ? accent : 0xB67E) : 0x18E7;
     }
     static const uint16_t badge_colors[] = {0xFDC4,0x47B9,0x9CDF,0x85F1,0xFF2C,0xE43B};
     for (int y = 0; y < 20; y++)
         for (int x = 0; x < 20 && left + 9 + x < width; x++)
-            if (x + y >= 5 && x + y < 34 && x - y < 15 && y - x < 15)
+            if (badge || (x + y >= 5 && x + y < 34 && x - y < 15 && y - x < 15))
                 pixels[(y + 14) * width + left + 9 + x] =
-                    saved ? badge_colors[index % COUNT] : 0x7BEF;
-    char digit[2] = {general ? '*' : (char)('1' + index), '\0'};
-    text(pixels, width, left + 15, 20, digit, font, 0x0841);
+                    badge ? badge[y * 20 + x] :
+                    general ? accent : saved ? badge_colors[index % COUNT] : 0x7BEF;
+    char digit[2] = {general ? (status == RA_V1_EVENT_DURABLE ? '+' :
+        status == RA_V1_EVENT_PENDING ? '.' : status == RA_V1_EVENT_UNCERTAIN ? '?' : '!') :
+        (char)('1' + index), 0};
+    if (!badge || status != RA_V1_EVENT_DURABLE)
+        text(pixels, width, left + 15, 20, digit, font, badge ? 0xFFFF : 0x0841);
     text(pixels, width, left + 35, 20, label, font, 0xFFFF);
 }
 

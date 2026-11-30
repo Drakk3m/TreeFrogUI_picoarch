@@ -15,7 +15,7 @@ extern unsigned char *SHA256(const unsigned char *, size_t, unsigned char *);
 #include <openssl/sha.h>
 #endif
 
-enum { SCOPE_CAP = 1024, ID_CAP = 64, LINE_CAP = 256 };
+enum { SCOPE_CAP = 1024, ID_CAP = 64, LINE_CAP = 384 };
 
 struct writer {
     char *data;
@@ -34,7 +34,7 @@ static bool append(struct writer *writer, const char *format, ...)
     return true;
 }
 
-static void digest(const char *data, size_t size, char hex[65])
+void ra_v1_progress_digest(const char *data, size_t size, char hex[65])
 {
     unsigned char output[32];
     SHA256((const unsigned char *)data, size, output);
@@ -46,6 +46,16 @@ static void digest(const char *data, size_t size, char hex[65])
     hex[64] = '\0';
 }
 
+bool ra_v1_progress_event_id(const char *scope, const char *id, char hex[65])
+{
+    char identity[SCOPE_CAP + ID_CAP + 64];
+    int size = snprintf(identity, sizeof identity, "{\"achievement_id\":\"%s\",\"scope\":%s}",
+                        id, scope);
+    if (size < 0 || (size_t)size >= sizeof identity) return false;
+    ra_v1_progress_digest(identity, (size_t)size, hex);
+    return true;
+}
+
 static enum ra_v1_write_result save(const struct ra_v1_progress *state, uint32_t generation)
 {
     const char prefix[] = "{\"kind\":\"progress\",\"payload\":";
@@ -55,29 +65,29 @@ static enum ra_v1_write_result save(const struct ra_v1_progress *state, uint32_t
     bool ok = append(&document, "%s{\"events\":[", prefix);
     bool first = true;
     for (unsigned i = 0; ok && i < state->count; ++i) {
-        if (!state->unlocked[i]) continue;
-        char identity[SCOPE_CAP + ID_CAP + 64], event_id[65];
-        int size = snprintf(identity, sizeof identity, "{\"achievement_id\":\"%s\",\"scope\":%s}",
-                            state->ids[i], state->scope);
-        if (size < 0 || (size_t)size >= sizeof identity) {
-            ok = false;
-            break;
-        }
-        digest(identity, (size_t)size, event_id);
-        ok = append(&document, "%s{\"achievement_id\":\"%s\",\"event_id\":\"%s\","
-                     "\"state\":\"unlocked\",\"timestamp_status\":\"unknown\","
-                     "\"verification\":\"local-runtime\"}", first ? "" : ",", state->ids[i], event_id);
+        const struct ra_v1_record *record = &state->records[i];
+        if (!record->present) continue;
+        char event_id[65];
+        ok = ra_v1_progress_event_id(state->scope, state->ids[i], event_id) &&
+             append(&document, "%s{\"achievement_id\":\"%s\",", first ? "" : ",", state->ids[i]);
+        if (ok && *record->core)
+            ok = append(&document, "\"core_sha256\":\"%s\",", record->core);
+        ok = ok && append(&document, "\"event_id\":\"%s\",\"state\":\"unlocked\","
+                         "\"timestamp_status\":\"%s\",", event_id, record->time ? "trusted" : "unknown");
+        if (ok && record->time)
+            ok = append(&document, "\"unlocked_at\":%" PRIu32 ",", record->time);
+        ok = ok && append(&document, "\"verification\":\"local-runtime\"}");
         first = false;
     }
     ok = ok && append(&document, "],\"generation\":%" PRIu32 ",\"scope\":%s}", generation, state->scope);
     if (ok) {
         char hash[65];
         size_t offset = sizeof prefix - 1;
-        digest(document.data + offset, document.used - offset, hash);
+        ra_v1_progress_digest(document.data + offset, document.used - offset, hash);
         ok = append(&document, ",\"sha256\":\"%s\",\"version\":1}", hash);
     }
     enum ra_v1_write_result result = ok ? ra_v1_replace_slot(state->directory,
-        generation % 2 ? 'b' : 'a', document.data, document.used) : RA_V1_WRITE_FAILED;
+        state->next_slot, document.data, document.used) : RA_V1_WRITE_FAILED;
     free(document.data);
     return result;
 }
@@ -101,9 +111,10 @@ enum ra_v1_write_result ra_v1_progress_create(struct ra_v1_progress *state, int 
             (i && strcmp(ids[i - 1], ids[i]) >= 0))
             return RA_V1_WRITE_FAILED;
     }
-    *state = (struct ra_v1_progress){.directory = directory, .scope = scope, .ids = ids, .count = count};
+    *state = (struct ra_v1_progress){.directory = directory, .scope = scope, .ids = ids, .count = count, .next_slot = 'a'};
     enum ra_v1_write_result result = save(state, 0);
-    if (result != RA_V1_WRITE_DURABLE) state->directory = -1;
+    if (result == RA_V1_WRITE_DURABLE) state->next_slot = 'b';
+    else state->directory = -1;
     return result;
 }
 
@@ -113,12 +124,15 @@ enum ra_v1_write_result ra_v1_progress_unlock(struct ra_v1_progress *state, cons
     if (state->uncertain) return RA_V1_WRITE_UNCERTAIN;
     for (unsigned i = 0; i < state->count; ++i) {
         if (strcmp(id, state->ids[i]) != 0) continue;
-        if (state->unlocked[i]) return RA_V1_WRITE_DURABLE;
+        if (state->records[i].present) return RA_V1_WRITE_DURABLE;
         if (state->generation == UINT32_MAX) return RA_V1_WRITE_FAILED;
-        state->unlocked[i] = true;
+        state->records[i].present = true;
         enum ra_v1_write_result result = save(state, state->generation + 1);
-        if (result == RA_V1_WRITE_DURABLE) ++state->generation;
-        else state->unlocked[i] = false;
+        if (result == RA_V1_WRITE_DURABLE) {
+            ++state->generation;
+            state->next_slot = state->next_slot == 'a' ? 'b' : 'a';
+        }
+        else state->records[i].present = false;
         state->uncertain = result == RA_V1_WRITE_UNCERTAIN;
         return result;
     }
