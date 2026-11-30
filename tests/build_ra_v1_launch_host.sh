@@ -12,6 +12,6 @@ tc="$sdk/opt/ext-toolchain/bin/mips-mti-linux-gnu-"
   -I. -Ilibretro-common/include -I../FrogUI/common -I"$rc/include" \
   -ffunction-sections -fdata-sections -Wl,--gc-sections -O1 \
   tests/ra_v1_launch_host.c tests/ra_v1_storage_faults.c core.c content.c util.c cheat.c patch.c unzip.c \
-  ra_v1_launch.c ra_v1_snapshot.c ra_v1_nes.c ra_lab.c ra_v1_progress.c ra_v1_slots.c ra_v1_worker.c \
+  ra_v1_launch.c ra_v1_snapshot.c ra_v1_nes.c ra_lab.c ra_v1_progress.c ra_v1_slots.c ra_v1_worker.c third-party/utf8proc/utf8proc.c \
   "$rc"/src/rcheevos/*.c "$rc"/src/rc_compat.c "$rc"/src/rc_util.c "$rc"/src/rhash/md5.c \
   "$sys/usr/lib/libcrypto.a" -Wl,--wrap=fsync,--wrap=write,--wrap=rc_runtime_do_frame -ldl -lm -lpthread -lz -lpng16 -o "$work/launch-host"

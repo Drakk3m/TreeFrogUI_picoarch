@@ -33,6 +33,26 @@ def make_case(name):
             files[dst] = (fixtures / src).read_bytes()
     if name == "second-game-uncompiled":
         rom = "roms/FC/contract-second-game.nes"
+    if name in ("unicode-nfc", "unicode-decomposed", "unicode-invalid-byte", "unicode-invalid-scalar"):
+        player = next(path for path in files if "/players/v1/" in path and path != selection)
+        profile = json.loads(files[player])
+        profile["payload"]["display_name"] = {"unicode-nfc": "Café 日本語",
+            "unicode-decomposed": "Cafe\u0301", "unicode-invalid-byte": "INVALID",
+            "unicode-invalid-scalar": "\ud800"}[name]
+        files[player] = json.dumps(profile, ensure_ascii=True).encode()
+        if name == "unicode-invalid-byte":
+            files[player] = files[player].replace(b"INVALID", b"\xc0\xaf")
+        if name == "unicode-nfc":
+            data = json.loads(files[definition])
+            data["payload"]["authorization"]["provenance"] = "Café 日本語"
+            canonical = json.dumps(data["payload"], ensure_ascii=False,
+                                   sort_keys=True, separators=(",", ":")).encode()
+            data["sha256"] = hashlib.sha256(canonical).hexdigest()
+            files[definition] = json.dumps(data, ensure_ascii=True).encode()
+            metadata = next(path for path in files if "/metadata/v1/" in path)
+            presentation = json.loads(files[metadata])
+            presentation["payload"]["achievements"][0]["title"] = "Café 日本語"
+            files[metadata] = json.dumps(presentation, ensure_ascii=False).encode()
     if name == "duplicate-key":
         files[selection] = files[selection].replace(b'"version": 1', b'"version": 1, "version": 1')
     if name == "corrupt-highest":
@@ -60,7 +80,7 @@ def make_case(name):
 
 for name in ("original", "second-game-uncompiled", "wrong-rom", "wrong-core",
              "missing-definition", "invalid-profile", "ambiguous", "invalid-condition",
-             "original-no-ra-data", "duplicate-key", "corrupt-highest", "legacy"):
+             "original-no-ra-data", "duplicate-key", "corrupt-highest", "unicode-nfc", "unicode-decomposed", "unicode-invalid-byte", "unicode-invalid-scalar", "legacy"):
     files, binary, rom = make_case(name)
     with TemporaryDirectory(dir=work, prefix="case-") as temp:
         staging = Path(temp) / "sd"
@@ -80,14 +100,14 @@ for name in ("original", "second-game-uncompiled", "wrong-rom", "wrong-core",
             assert result.returncode == 0 and "launch gameplay advanced normally" in trace
             if name == "original":
                 assert trace.count("observed unlock ") == 6
-            if name in ("original", "second-game-uncompiled"):
+            if name in ("original", "second-game-uncompiled", "unicode-nfc"):
                 assert "external package active" in trace and "RA-LAB: loaded" not in trace
             elif name == "legacy":
                 assert "RA-LAB: loaded" in trace and trace.count("[local saved]") == 6
             else:
                 assert "launch evaluator active=0" in trace and "observed unlock " not in trace
             if sanitized and name != "wrong-core":
-                expect = "accept" if name in ("original", "second-game-uncompiled") else "reject"
+                expect = "accept" if name in ("original", "second-game-uncompiled", "unicode-nfc") else "reject"
                 subprocess.run([str(sanitized), str(sd), str(sd / rom), expect], check=True)
             print(f"PASS {name}", flush=True)
         finally:

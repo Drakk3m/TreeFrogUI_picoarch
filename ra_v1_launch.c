@@ -1,7 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ra_v1_launch.h"
+#include "ra_v1_view.h"
 #include "ra_v1_nes.h"
 #include "ra_lab.h"
+#include "third-party/utf8proc/utf8proc.h"
 
 #include <errno.h>
 #include <strings.h>
@@ -32,6 +34,77 @@ typedef struct {
 static void whitespace(Json *j)
 {
     j->next += strspn(j->next, " \r\n\t");
+}
+
+static bool scalar_ok(int code)
+{
+    return code >= 32 && !(code >= 127 && code <= 159) &&
+        (code & 0xffff) < 0xfffe;
+}
+
+static int hex_quad(char **cursor)
+{
+    unsigned code = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        unsigned char c = (unsigned char)**cursor;
+        if (c >= '0' && c <= '9') c -= '0';
+        else if (c >= 'a' && c <= 'f') c -= 'a' - 10;
+        else if (c >= 'A' && c <= 'F') c -= 'A' - 10;
+        else return -1;
+        ++*cursor;
+        code = code * 16 + c;
+    }
+    return (int)code;
+}
+
+static bool string_token(Json *j, Token *t)
+{
+    char *out = j->next;
+    t->text = out;
+    bool unicode = false;
+    while (*j->next != '"') {
+        if ((size_t)(out - t->text) >= 2048) return false;
+        unsigned char c = (unsigned char)*j->next;
+        if (c == '\\') {
+            c = (unsigned char)*++j->next;
+            if (!c) return false;
+            ++j->next;
+            if (c == 'u') {
+                int code = hex_quad(&j->next);
+                if (code >= 0xd800 && code <= 0xdbff) {
+                    if (strncmp(j->next, "\\u", 2)) return false;
+                    j->next += 2;
+                    int low = hex_quad(&j->next);
+                    if (low < 0xdc00 || low > 0xdfff) return false;
+                    code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00;
+                }
+                if (!scalar_ok(code) || (code >= 0xd800 && code <= 0xdfff)) return false;
+                out += utf8proc_encode_char(code, (uint8_t *)out);
+                unicode |= code >= 128;
+            } else if (c == '"' || c == '\\' || c == '/') *out++ = (char)c;
+            else return false;
+        } else if (c < 128) {
+            if (!scalar_ok(c)) return false;
+            *out++ = *j->next++;
+        } else {
+            int code;
+            utf8proc_ssize_t bytes = utf8proc_iterate((const uint8_t *)j->next, -1, &code);
+            if (bytes <= 0 || !scalar_ok(code)) return false;
+            memmove(out, j->next, (size_t)bytes);
+            out += bytes;
+            j->next += bytes;
+            unicode = true;
+        }
+    }
+    ++j->next;
+    *out = 0;
+    if (unicode) {
+        uint8_t *nfc = utf8proc_NFC((const uint8_t *)t->text);
+        bool equal = nfc && !strcmp((const char *)nfc, t->text);
+        free(nfc);
+        return equal;
+    }
+    return true;
 }
 
 static bool parse(Json *j, unsigned depth)
@@ -66,19 +139,7 @@ static bool parse(Json *j, unsigned depth)
         }
         if (*j->next++ != last) return false;
     } else if (first == '"') {
-        char *out = j->next;
-        t->text = out;
-        while (*j->next != '"') {
-            unsigned char c = (unsigned char)*j->next++;
-            if (c == '\\') {
-                c = (unsigned char)*j->next++;
-                if (c != '"' && c != '\\' && c != '/') return false;
-            }
-            if (c < 32 || c > 126) return false;
-            *out++ = (char)c;
-        }
-        ++j->next;
-        *out = 0;
+        if (!string_token(j, t)) return false;
     } else if (first >= '0' && first <= '9') {
         t->type = '#';
         t->text = j->next - 1;
@@ -169,7 +230,10 @@ static bool shape(Token *t, unsigned count)
 
 static bool sized(const char *s, unsigned max)
 {
-    return *s && strlen(s) <= max;
+    if (!*s) return false;
+    unsigned length = 0;
+    for (; *s; ++s) if (((unsigned char)*s & 0xc0) != 0x80) ++length;
+    return length <= max;
 }
 
 static void hex_sha(const unsigned char bytes[32], char out[65])
@@ -302,7 +366,7 @@ static DIR *listing(int dir, const char *name)
     return result;
 }
 
-static bool profile(int base, char selected[37])
+static bool profile(int base, char selected[37], char display[257], char avatar_hash[65])
 {
     int dir = directories(base, "players/v1");
     if (dir < 0) return false;
@@ -320,6 +384,7 @@ static bool profile(int base, char selected[37])
         if (field(p, "avatar_sha256")) {
             const char *avatar = str(p, "avatar_sha256");
             valid = strlen(avatar) == 64 && strspn(avatar, "0123456789abcdef") == 64;
+            if (valid && avatar_hash) memcpy(avatar_hash, avatar, 65);
             ++fields;
         }
         if (field(p, "ra_username")) {
@@ -328,6 +393,7 @@ static bool profile(int base, char selected[37])
         }
         valid = valid && shape(p, fields) && !strcmp(str(p, "profile_id"), selected) &&
             sized(str(p, "display_name"), 64);
+        if (valid) snprintf(display, 257, "%s", str(p, "display_name"));
         discard(j);
     }
     close(dir);
@@ -338,12 +404,17 @@ struct ra_v1_package {
     Json *definition;
     unsigned count, features;
     uint32_t revision;
-    char profile[37];
+    char profile[37], display[257];
     char scope_key[65], scope[640];
     const char *ids[RA_V1_ACHIEVEMENTS];
     struct ra_v1_progress progress;
     struct ra_v1_worker *worker;
-    bool initialize_scope;
+    bool initialize_scope, known;
+#ifdef RA_V1_FRONTEND
+    char *descriptions[RA_V1_ACHIEVEMENTS];
+    char *badges[RA_V1_ACHIEVEMENTS];
+    unsigned points[RA_V1_ACHIEVEMENTS];
+#endif
     size_t trigger_bytes;
     char *titles[RA_V1_ACHIEVEMENTS];
     struct ra_v1_trigger triggers[RA_V1_ACHIEVEMENTS];
@@ -475,18 +546,18 @@ static int create_dir(int parent, const char *name)
     return subdir(parent, name);
 }
 
-static void recover_progress(int base, struct ra_v1_package *pkg)
+static void recover_progress(int base, struct ra_v1_package *pkg, bool readonly)
 {
     const char *parts[] = {"progress", "v1", pkg->profile, pkg->scope_key};
     int dir = dup(base);
     for (unsigned i = 0; dir >= 0 && i < sizeof parts / sizeof parts[0]; ++i) {
-        int next = create_dir(dir, parts[i]);
+        int next = readonly ? subdir(dir, parts[i]) : create_dir(dir, parts[i]);
         close(dir);
         dir = next;
     }
-    if (dir < 0 || flock(dir, LOCK_EX | LOCK_NB)) {
+    if (dir < 0 || (!readonly && flock(dir, LOCK_EX | LOCK_NB))) {
         if (dir >= 0) close(dir);
-        fputs("RA-V1: progress directory or writer lease unavailable\n", stderr);
+        if (!readonly) fputs("RA-V1: progress directory or writer lease unavailable\n", stderr);
         return;
     }
     struct ra_v1_record *b = calloc(pkg->count, sizeof *b);
@@ -516,6 +587,8 @@ static void recover_progress(int base, struct ra_v1_package *pkg)
     free(b);
     if (a_status > 0 && b_status > 0 && a_gen == b_gen && conflict)
         fputs("RA-V1: same-generation progress conflict merged\n", stderr);
+    pkg->known = a_status > 0 || b_status > 0;
+    if (readonly) { close(dir); return; }
     pkg->progress.directory = dir;
     pkg->progress.scope = pkg->scope;
     pkg->progress.ids = pkg->ids;
@@ -630,7 +703,7 @@ static bool safe_locator(const char *rom)
         if (!n || n > 255 || rom[n - 1] == '.' || rom[n - 1] == ' ') return false;
         for (size_t i = 0; i < n; ++i) {
             unsigned char c = (unsigned char)rom[i];
-            if (c < 32 || c > 126 || strchr("\\\":<>|?*", c)) return false;
+            if (c < 32 || c == 127 || strchr("\\\":<>|?*", c)) return false;
         }
         size_t stem = strcspn(rom, "./");
         for (unsigned i = 0; i < sizeof reserved / sizeof reserved[0]; ++i)
@@ -644,10 +717,16 @@ static bool safe_locator(const char *rom)
 void ra_v1_package_free(struct ra_v1_package *package)
 {
     if (!package) return;
+#ifndef RA_V1_FRONTEND
     ra_v1_worker_stop(package->worker);
+#endif
     if (package->progress.directory >= 0) close(package->progress.directory);
     for (unsigned i = 0; i < package->count; ++i) {
         free(package->titles[i]);
+#ifdef RA_V1_FRONTEND
+        free(package->descriptions[i]);
+        free(package->badges[i]);
+#endif
         free((void *)package->triggers[i].badge_rgb565);
     }
     discard(package->definition);
@@ -675,13 +754,13 @@ static uint32_t big_endian(const unsigned char *p)
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
 
-static bool bounded_png(const unsigned char *data, size_t size)
+static bool bounded_png(const unsigned char *data, size_t size, unsigned edge)
 {
     const unsigned char signature[] = {137, 80, 78, 71, 13, 10, 26, 10};
     if (size < 45 || memcmp(data, signature, sizeof signature) ||
         big_endian(data + 8) != 13 || memcmp(data + 12, "IHDR", 4)) return false;
     uint32_t width = big_endian(data + 16), height = big_endian(data + 20);
-    if (!width || !height || width > 64 || height > 64 || data[24] != 8 ||
+    if (!width || !height || width > edge || height > edge || data[24] != 8 ||
         (data[25] != 2 && data[25] != 6) || data[26] || data[27] || data[28]) return false;
     bool idat = false;
     for (size_t offset = 8; offset <= size - 12;) {
@@ -698,7 +777,7 @@ static bool bounded_png(const unsigned char *data, size_t size)
     return false;
 }
 
-static uint16_t *badge(int assets, const char *hash)
+static uint16_t *badge(int assets, const char *hash, unsigned edge)
 {
     char name[70];
     snprintf(name, sizeof name, "%s.png", hash);
@@ -720,7 +799,7 @@ static uint16_t *badge(int assets, const char *hash)
     }
     char actual[65];
     ra_v1_progress_digest((const char *)source, length, actual);
-    if (strcmp(actual, hash) || !bounded_png(source, length)) goto done;
+    if (strcmp(actual, hash) || !bounded_png(source, length, edge)) goto done;
     png_image image = {0};
     image.version = PNG_IMAGE_VERSION;
     if (!png_image_begin_read_from_memory(&image, source, length)) {
@@ -748,8 +827,11 @@ done:
     return icon;
 }
 
-static void load_metadata(int base, struct ra_v1_package *pkg, const char *game)
+static void load_metadata(int base, struct ra_v1_package *pkg, const char *game, const char *sd)
 {
+#ifndef RA_V1_FRONTEND
+    (void)sd;
+#endif
     Token *def = field(pkg->definition->tokens, "payload"), *set = field(def, "set");
     char directory[256], name[16];
     snprintf(directory, sizeof directory, "metadata/v1/%s/%s/%s", game,
@@ -784,6 +866,11 @@ static void load_metadata(int base, struct ra_v1_package *pkg, const char *game)
         if (valid) {
             pkg->titles[i] = strdup(str(row, "title"));
             valid = pkg->titles[i] != NULL;
+#ifdef RA_V1_FRONTEND
+            pkg->descriptions[i] = strdup(str(row, "description"));
+            pkg->points[i] = points;
+            valid = valid && pkg->descriptions[i] != NULL;
+#endif
             if (asset) memcpy(hashes[i], str(row, "badge_sha256"), 65);
         }
     }
@@ -792,6 +879,11 @@ static void load_metadata(int base, struct ra_v1_package *pkg, const char *game)
         for (unsigned i = 0; i < pkg->count; ++i) {
             free(pkg->titles[i]);
             pkg->titles[i] = NULL;
+#ifdef RA_V1_FRONTEND
+            free(pkg->descriptions[i]);
+            pkg->descriptions[i] = NULL;
+            pkg->points[i] = 0;
+#endif
         }
         return;
     }
@@ -801,15 +893,25 @@ static void load_metadata(int base, struct ra_v1_package *pkg, const char *game)
     for (unsigned i = 0; i < pkg->count; ++i) {
         pkg->triggers[i].title = pkg->titles[i];
         if (assets >= 0 && *hashes[i] && artwork_budget >= 800) {
-            pkg->triggers[i].badge_rgb565 = badge(assets, hashes[i]);
-            if (pkg->triggers[i].badge_rgb565) { artwork_budget -= 800; ++loaded; }
+            pkg->triggers[i].badge_rgb565 = badge(assets, hashes[i], 64);
+            if (pkg->triggers[i].badge_rgb565) {
+#ifdef RA_V1_FRONTEND
+                char path[1024];
+                int n = snprintf(path, sizeof path, "%s/cubegm/enhanced/ra/assets/v1/%s.png", sd, hashes[i]);
+                if (n > 0 && (size_t)n < sizeof path) pkg->badges[i] = strdup(path);
+                free((void *)pkg->triggers[i].badge_rgb565);
+                pkg->triggers[i].badge_rgb565 = NULL;
+#endif
+                artwork_budget -= 800;
+                ++loaded;
+            }
         }
     }
     if (assets >= 0) close(assets);
     fprintf(stderr, "RA-V1: notification metadata ready (%u badges)\n", loaded);
 }
 
-struct ra_v1_package *ra_v1_package_open(const char *root, const char *rom, const char *sha256)
+static struct ra_v1_package *open_package(const char *root, const char *rom, const char *sha256, bool readonly, bool metadata)
 {
     if (!root || !rom || !sha256 || strlen(sha256) != 64 ||
         strspn(sha256, "0123456789abcdef") != 64) return NULL;
@@ -833,13 +935,13 @@ struct ra_v1_package *ra_v1_package_open(const char *root, const char *rom, cons
     if (pkg) pkg->progress.directory = -1;
     const char *failure = NULL;
     if (!pkg || !find_identity(base, rom, sha256, file, game)) failure = "identity absent or invalid";
-    else if (!profile(base, pkg->profile)) failure = "selected profile absent or invalid";
+    else if (!profile(base, pkg->profile, pkg->display, NULL)) failure = "selected profile absent or invalid";
     else if (!find_definition(base, game, sha256, file, pkg)) failure = "definition absent, invalid or ambiguous";
     else if (!scope_key(pkg, sha256)) failure = "cannot establish progress scope";
     else {
         for (unsigned i = 0; i < pkg->count; ++i) pkg->ids[i] = pkg->triggers[i].id;
-        recover_progress(base, pkg);
-        load_metadata(base, pkg, game);
+        recover_progress(base, pkg, readonly);
+        if (metadata) load_metadata(base, pkg, game, root);
     }
     close(base);
     if (failure) {
@@ -849,6 +951,12 @@ struct ra_v1_package *ra_v1_package_open(const char *root, const char *rom, cons
     }
     fprintf(stderr, "RA-V1: verified %u definitions at revision %u\n", pkg->count, (unsigned)pkg->revision);
     return pkg;
+}
+
+#ifndef RA_V1_FRONTEND
+struct ra_v1_package *ra_v1_package_open(const char *root, const char *rom, const char *sha256)
+{
+    return open_package(root, rom, sha256, false, true);
 }
 
 static bool observed(void *context, const char *id)
@@ -882,3 +990,167 @@ bool ra_v1_package_activate(struct ra_v1_package *package, const char *core_sha2
             sizeof(Json) + package->definition->allocated, package->trigger_bytes);
     return true;
 }
+#endif
+#ifdef RA_V1_FRONTEND
+typedef bool (*identity_consumer)(const char *, const char *, void *);
+
+static bool scan_identities(const char *root, identity_consumer visit, void *context)
+{
+    int root_dir = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (root_dir < 0) return false;
+    DIR *games = listing(root_dir, "cubegm/enhanced/ra/identities/v1");
+    close(root_dir);
+    if (!games) return false;
+    unsigned visited = 0;
+    bool clean = true;
+    struct dirent *game;
+    while (clean && (game = readdir(games))) {
+        if (++visited > SCAN_LIMIT) { clean = false; break; }
+        if (!uuid(game->d_name)) continue;
+        DIR *identities = listing(dirfd(games), game->d_name);
+        if (!identities) { clean = false; break; }
+        struct dirent *entry;
+        while (clean && (entry = readdir(identities))) {
+            if (++visited > SCAN_LIMIT) { clean = false; break; }
+            if (strlen(entry->d_name) != 69 || strcmp(entry->d_name + 64, ".json")) continue;
+            Json *doc = read_json(dirfd(identities), entry->d_name);
+            Token *p = payload(doc, "identity", false);
+            Token *c = field(p, "content");
+            const char *sha = str(c, "sha256"), *rom = str(p, "rom_path");
+            if (shape(p, 4) && !strcmp(str(p, "game_id"), game->d_name) &&
+                hex_digest(sha) && content(c, sha) && safe_locator(rom) &&
+                ra_platform_v1_bind(str(p, "platform"), rom, 7, false)) {
+                char key[65];
+                hash_token(c, key);
+                if (!strncmp(key, entry->d_name, 64)) {
+                    char locator[513], digest[65];
+                    strcpy(locator, rom);
+                    memcpy(digest, sha, sizeof digest);
+                    discard(doc);
+                    doc = NULL;
+                    clean = visit(locator, digest, context);
+                }
+            }
+            discard(doc);
+        }
+        closedir(identities);
+    }
+    closedir(games);
+    return clean;
+}
+
+struct lookup_state { const char *rom; char digest[65]; };
+static bool locate(const char *rom, const char *sha, void *data)
+{
+    struct lookup_state *lookup = data;
+    if (strcmp(lookup->rom, rom)) return true;
+    if (*lookup->digest) return false;
+    memcpy(lookup->digest, sha, 65);
+    return true;
+}
+
+bool ra_v1_view_open(const char *root, const char *rom, struct ra_v1_view *view)
+{
+    memset(view, 0, sizeof *view);
+    size_t length = strlen(root);
+    if (strncmp(root, rom, length) || rom[length] != '/') return false;
+    struct lookup_state lookup = {.rom = rom + length + 1};
+    if (!scan_identities(root, locate, &lookup) || !*lookup.digest) return false;
+    struct ra_v1_package *pkg = open_package(root, rom, lookup.digest, true, true);
+    if (!pkg) return false;
+    Token *key = field(field(pkg->definition->tokens, "payload"), "set");
+    view->known = pkg->known;
+    view->diagnostic = !strncmp(str(key, "namespace"), "diagnostic.", 11);
+    view->count = pkg->count;
+    memcpy(view->profile, pkg->display, sizeof view->profile);
+    view->owner = pkg;
+    for (unsigned i = 0; i < pkg->count; ++i) {
+        struct ra_v1_view_item *item = &view->items[i];
+        *item = (struct ra_v1_view_item){
+            pkg->ids[i], pkg->triggers[i].title, pkg->descriptions[i], pkg->badges[i],
+            pkg->points[i], pkg->progress.records[i].present
+        };
+        view->unlocked += item->unlocked;
+    }
+    return true;
+}
+
+void ra_v1_view_close(struct ra_v1_view *view)
+{
+    ra_v1_package_free(view->owner);
+    memset(view, 0, sizeof *view);
+}
+
+struct total_state {
+    const char *root;
+    unsigned count, scopes;
+    bool diagnostic;
+    char seen[256][65];
+};
+
+static bool count_identity(const char *path, const char *sha, void *data)
+{
+    struct total_state *total = data;
+    char full[1024];
+    int count = snprintf(full, sizeof full, "%s/%s", total->root, path);
+    if (count < 0 || (size_t)count >= sizeof full) return true;
+    struct ra_v1_package *pkg = open_package(total->root, full, sha, true, false);
+    if (!pkg) return true;
+    bool bounded = true;
+    Token *key = field(field(pkg->definition->tokens, "payload"), "set");
+    bool diagnostic = !strncmp(str(key, "namespace"), "diagnostic.", 11);
+    if (pkg->known && diagnostic == total->diagnostic) {
+        unsigned i = 0;
+        while (i < total->scopes && strcmp(total->seen[i], pkg->scope_key)) ++i;
+        if (i == total->scopes) {
+            bounded = i < sizeof total->seen / sizeof total->seen[0];
+            if (bounded) {
+                memcpy(total->seen[total->scopes++], pkg->scope_key, 65);
+                for (unsigned j = 0; j < pkg->count; ++j)
+                    total->count += pkg->progress.records[j].present;
+            }
+        }
+    }
+    ra_v1_package_free(pkg);
+    return bounded;
+}
+
+bool ra_v1_view_profile(const char *root, char display[257], char *avatar, size_t capacity)
+{
+    if (!capacity) return false;
+    *avatar = 0;
+    int sd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (sd < 0) return false;
+    int base = directories(sd, "cubegm/enhanced/ra");
+    close(sd);
+    if (base < 0) return false;
+    char selected[37], hash[65] = "";
+    bool valid = profile(base, selected, display, hash);
+    if (valid && *hash) {
+        int assets = directories(base, "assets/v1");
+        if (assets >= 0) {
+            uint16_t *verified = badge(assets, hash, 96);
+            if (verified) {
+                int size = snprintf(avatar, capacity, "%s/cubegm/enhanced/ra/assets/v1/%s.png", root, hash);
+                if (size < 0 || (size_t)size >= capacity) *avatar = 0;
+                free(verified);
+            }
+            close(assets);
+        }
+    }
+    close(base);
+    return valid;
+}
+
+int ra_v1_view_total(const char *root, bool diagnostic)
+{
+    struct total_state *total = calloc(1, sizeof *total);
+    if (!total) return -1;
+    total->root = root;
+    total->diagnostic = diagnostic;
+    bool clean = scan_identities(root, count_identity, total);
+    int result = clean && total->scopes ? (int)total->count : -1;
+    free(total);
+    return result;
+}
+#endif
