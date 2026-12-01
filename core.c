@@ -50,13 +50,16 @@ static struct ra_v1_package *ra_v1_package;
 static struct ra_v1_snapshot ra_v1_content = { .fd = -1 };
 
 static struct ra_v1_snapshot ra_v1_core = { .fd = -1 };
+enum ra_core_trust { RA_CORE_UNVERIFIED, RA_CORE_SEALED, RA_CORE_LOCAL_V1 };
+static enum ra_core_trust ra_v1_trust;
+static char ra_v1_core_digest[65];
 static struct ra_v1_buffer ra_v1_buffer;
 static struct retro_game_info_ext ra_v1_extended;
 static bool ra_v1_nes_buffer_offered;
 
 bool core_ra_buffer_environment(unsigned command, void *data)
 {
-    if (ra_v1_core.fd < 0) return false;
+    if (ra_v1_trust == RA_CORE_UNVERIFIED) return false;
     if (command == RETRO_ENVIRONMENT_GET_GAME_INFO_EXT && data && ra_v1_extended.data) {
         *(const struct retro_game_info_ext **)data = &ra_v1_extended;
         return true;
@@ -76,29 +79,52 @@ bool core_ra_buffer_environment(unsigned command, void *data)
 void *core_load_library(const char *path, int flags)
 {
     ra_v1_nes_buffer_offered = false;
+    ra_v1_trust = RA_CORE_UNVERIFIED;
+    ra_v1_core_digest[0] = 0;
     ra_v1_snapshot_close(&ra_v1_core);
     const char *name = strrchr(path, '/');
     name = name ? name + 1 : path;
-    if (!strcmp(name, "fceumm_libretro.so") &&
-        ra_v1_snapshot_open(path, &ra_v1_core)) {
+    if (strcmp(name, "fceumm_libretro.so")) return dlopen(path, flags);
+
+    if (ra_v1_snapshot_open(path, &ra_v1_core)) {
         if (ra_v1_nes_provider(ra_v1_core.sha256, 7, RA_V1_NES_RAM_SIZE)) {
             void *handle = dlopen(ra_v1_core.path, flags);
             if (handle) {
-                fprintf(stderr, "RA-V1: loaded approved FCEUmm binary from verified snapshot\n");
+                ra_v1_trust = RA_CORE_SEALED;
+                memcpy(ra_v1_core_digest, ra_v1_core.sha256, sizeof ra_v1_core_digest);
+                fprintf(stderr, "RA-V1: core trust sealed-v1\n");
                 return handle;
             }
-        } else {
-            fprintf(stderr, "RA-V1: installed FCEUmm digest is unapproved\n");
         }
         ra_v1_snapshot_close(&ra_v1_core);
     }
-    return dlopen(path, flags);
+
+    /* Local offline policy v1 verifies the installed file before dlopen.
+     * The owner and installed environment are trusted. The pathname may
+     * change between verification and loading, unlike the sealed route. */
+    struct ra_v1_buffer installed;
+    bool approved = false;
+    if (ra_v1_buffer_open(path, &installed)) {
+        approved = ra_v1_nes_provider(installed.sha256, 7, RA_V1_NES_RAM_SIZE);
+        if (approved) memcpy(ra_v1_core_digest, installed.sha256, sizeof ra_v1_core_digest);
+        ra_v1_buffer_close(&installed);
+    }
+    void *handle = dlopen(path, flags);
+    if (handle && approved) {
+        ra_v1_trust = RA_CORE_LOCAL_V1;
+        fprintf(stderr, "RA-V1: core trust local-offline-v1 (installed file digest)\n");
+    } else if (handle) {
+        fprintf(stderr, "RA-V1: installed FCEUmm core unapproved or unreadable\n");
+    }
+    return handle;
 }
 
 void core_close_library(void *handle)
 {
     if (handle) dlclose(handle);
     ra_v1_snapshot_close(&ra_v1_core);
+    ra_v1_trust = RA_CORE_UNVERIFIED;
+    ra_v1_core_digest[0] = 0;
 }
 
 static void ra_v1_release_content(void)
@@ -970,7 +996,7 @@ int core_load_content(struct content *content) {
 	const struct retro_game_info ordinary = game_info;
 	const char *ordinary_path = ordinary.path;
 	const char *extension = strrchr(content->path, '.');
-	if (ra_v1_core.fd >= 0 && ra_v1_nes_buffer_offered && ordinary_path &&
+	if (ra_v1_trust != RA_CORE_UNVERIFIED && ra_v1_nes_buffer_offered && ordinary_path &&
 	    !ordinary.data && extension && !strcasecmp(extension, ".nes") &&
 	    ra_v1_buffer_open(ordinary_path, &ra_v1_buffer)) {
 		ra_v1_package = ra_v1_package_open(RA_V1_SD_ROOT, content->path, ra_v1_buffer.sha256);
@@ -983,7 +1009,7 @@ int core_load_content(struct content *content) {
 			};
 			fprintf(stderr, "RA-V1: verified private ROM buffer (%zu bytes)\n", game_info.size);
 		} else ra_v1_buffer_close(&ra_v1_buffer);
-	} else if (ra_v1_core.fd >= 0 && ordinary_path && !ordinary.data &&
+	} else if (ra_v1_trust == RA_CORE_SEALED && ordinary_path && !ordinary.data &&
 	           ra_v1_snapshot_open(ordinary_path, &ra_v1_content)) {
 		ra_v1_package = ra_v1_package_open(RA_V1_SD_ROOT, content->path, ra_v1_content.sha256);
 		if (ra_v1_package) game_info.path = ra_v1_content.path;
@@ -1006,7 +1032,7 @@ int core_load_content(struct content *content) {
 			current_core.retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
 		size_t bytes = ram && current_core.retro_get_memory_size
 			? current_core.retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM) : 0;
-		if (!ra_v1_package_activate(ra_v1_package, ra_v1_core.sha256, bytes))
+		if (!ra_v1_package_activate(ra_v1_package, ra_v1_core_digest, bytes))
 			PA_WARN("RA-V1: live provider or evaluator unavailable\n");
 	} else {
 		ra_lab_open(core_path, game_info.data, game_info.size, game_info.path);
