@@ -21,6 +21,7 @@ void core_log_cb(enum retro_log_level level, const char *fmt, ...) {
 }
 static bool env(unsigned command, void *value)
 {
+    if (core_ra_buffer_environment(command, value)) return true;
     if (command == RETRO_ENVIRONMENT_GET_LOG_INTERFACE) {
         ((struct retro_log_callback *)value)->log = core_log_cb;
         return true;

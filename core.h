@@ -65,6 +65,7 @@ bool disc_switch_index(unsigned index);
 bool disc_replace_index(unsigned index, const char *content_path);
 
 void core_extract_name(const char* core_file, char *buf, size_t len);
+bool core_ra_buffer_environment(unsigned command, void *data);
 void *core_load_library(const char *path, int flags);
 void core_close_library(void *handle);
 int core_open(const char *corefile, const char* tag_name);

@@ -13,6 +13,7 @@
 #include "ra_v1_launch.h"
 #include "ra_v1_nes.h"
 #include "ra_v1_snapshot.h"
+#include "ra_v1_buffer.h"
 #ifndef RA_V1_SD_ROOT
 #define RA_V1_SD_ROOT "/mnt/sdcard"
 #endif
@@ -49,9 +50,32 @@ static struct ra_v1_package *ra_v1_package;
 static struct ra_v1_snapshot ra_v1_content = { .fd = -1 };
 
 static struct ra_v1_snapshot ra_v1_core = { .fd = -1 };
+static struct ra_v1_buffer ra_v1_buffer;
+static struct retro_game_info_ext ra_v1_extended;
+static bool ra_v1_nes_buffer_offered;
+
+bool core_ra_buffer_environment(unsigned command, void *data)
+{
+    if (ra_v1_core.fd < 0) return false;
+    if (command == RETRO_ENVIRONMENT_GET_GAME_INFO_EXT && data && ra_v1_extended.data) {
+        *(const struct retro_game_info_ext **)data = &ra_v1_extended;
+        return true;
+    }
+    if (command != RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE || !data) return false;
+    const struct retro_system_content_info_override *entry = data;
+    /* This exact list and lifetime are from the approved FCEUmm binary. */
+    if (!entry->extensions || strcmp(entry->extensions, "fds|nes|unf|unif") ||
+        entry->need_fullpath || entry->persistent_data || entry[1].extensions)
+        return false;
+    ra_v1_nes_buffer_offered = true;
+    return true;
+}
+
+
 
 void *core_load_library(const char *path, int flags)
 {
+    ra_v1_nes_buffer_offered = false;
     ra_v1_snapshot_close(&ra_v1_core);
     const char *name = strrchr(path, '/');
     name = name ? name + 1 : path;
@@ -84,6 +108,8 @@ static void ra_v1_release_content(void)
         ra_v1_package = NULL;
     }
     ra_v1_snapshot_close(&ra_v1_content);
+    ra_v1_buffer_close(&ra_v1_buffer);
+    ra_v1_extended = (struct retro_game_info_ext){0};
 }
 
 static uint32_t buttons = 0;
@@ -437,6 +463,7 @@ static bool pa_set_rumble_state(unsigned port, enum retro_rumble_effect effect, 
 }
 
 static bool pa_environment(unsigned cmd, void *data) {
+    if (core_ra_buffer_environment(cmd, data)) return true;
 	switch(cmd) {
 	case RETRO_ENVIRONMENT_GET_OVERSCAN: { /* 2 */
 		bool *out = (bool *)data;
@@ -940,18 +967,34 @@ int core_load_content(struct content *content) {
 	/* Resolve the original locator, but hash and hand off the effective bytes. */
 	ra_lab_close();
 	ra_v1_release_content();
-	const char *ordinary_path = game_info.path;
-	if (ra_v1_core.fd >= 0 && ordinary_path && !game_info.data &&
-	    ra_v1_snapshot_open(ordinary_path, &ra_v1_content)) {
-		ra_v1_package = ra_v1_package_open(RA_V1_SD_ROOT, content->path,
-			ra_v1_content.sha256);
+	const struct retro_game_info ordinary = game_info;
+	const char *ordinary_path = ordinary.path;
+	const char *extension = strrchr(content->path, '.');
+	if (ra_v1_core.fd >= 0 && ra_v1_nes_buffer_offered && ordinary_path &&
+	    !ordinary.data && extension && !strcasecmp(extension, ".nes") &&
+	    ra_v1_buffer_open(ordinary_path, &ra_v1_buffer)) {
+		ra_v1_package = ra_v1_package_open(RA_V1_SD_ROOT, content->path, ra_v1_buffer.sha256);
+		if (ra_v1_package) {
+			game_info.data = ra_v1_buffer.data;
+			game_info.size = ra_v1_buffer.size;
+			ra_v1_extended = (struct retro_game_info_ext){
+				.full_path = ordinary_path, .ext = "nes",
+				.data = game_info.data, .size = game_info.size
+			};
+			fprintf(stderr, "RA-V1: verified private ROM buffer (%zu bytes)\n", game_info.size);
+		} else ra_v1_buffer_close(&ra_v1_buffer);
+	} else if (ra_v1_core.fd >= 0 && ordinary_path && !ordinary.data &&
+	           ra_v1_snapshot_open(ordinary_path, &ra_v1_content)) {
+		ra_v1_package = ra_v1_package_open(RA_V1_SD_ROOT, content->path, ra_v1_content.sha256);
 		if (ra_v1_package) game_info.path = ra_v1_content.path;
 		else ra_v1_snapshot_close(&ra_v1_content);
 	}
 	bool loaded = current_core.retro_load_game(&game_info);
+	ra_v1_extended = (struct retro_game_info_ext){0};
+	ra_v1_buffer_close(&ra_v1_buffer); /* negotiated persistent_data=false */
 	if (!loaded && ra_v1_package) {
 		ra_v1_release_content();
-		game_info.path = ordinary_path;
+		game_info = ordinary;
 		loaded = current_core.retro_load_game(&game_info);
 	}
 	if (!loaded) {
