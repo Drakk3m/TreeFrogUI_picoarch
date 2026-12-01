@@ -6,6 +6,7 @@
 #include <math.h>
 #include <time.h>
 #include "core.h"
+#include "ra_lab.h"
 #include "libpicofe/fonts.h"
 #include "libpicofe/plat.h"
 #include "main.h"
@@ -2786,7 +2787,8 @@ if (sf3000_use_hwdisp) {
 
         /* FPS / overlay text: render into a copy of src (RGB565), since src
          * itself is owned by the core and may be read-only. */
-        if (msg[0]) {
+        const bool lab_popup = game_frame && ra_lab_notification();
+        if (msg[0] || lab_popup) {
             static uint16_t *compose_buf = NULL;
             static int compose_cap = 0;
             int need = width * height;
@@ -2814,7 +2816,7 @@ if (sf3000_use_hwdisp) {
                 int ts = height / 120; if (ts < 1) ts = 1;
                 int tx = 4, ty = 4;
                 /* Background bar */
-                int bw = vis * 8 * ts + 4;
+                int bw = vis ? vis * 8 * ts + 4 : 0;
                 int bh = 8 * ts + 4;
                 for (int by = 0; by < bh && (ty + by) < height; by++) {
                     uint16_t *r = compose_buf + (size_t)(ty + by) * width + tx;
@@ -2840,6 +2842,7 @@ if (sf3000_use_hwdisp) {
                         }
                     }
                 }
+                if (lab_popup) ra_lab_draw(compose_buf, width, height, fontdata8x8);
                 if (ff_skip) return;    /* FF: drop this present to keep display 60fps */
                 /* R36SX: disp_frame hangs → direct fb0 write. SF3000: disp_frame. */
                 sf3000_hw_present_frame(compose_buf, width, height, width * 2, 1);

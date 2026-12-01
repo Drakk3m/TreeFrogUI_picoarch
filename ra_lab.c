@@ -1,0 +1,306 @@
+#define _POSIX_C_SOURCE 200809L
+#include "ra_lab.h"
+#include "rc_runtime.h"
+#include "rc_runtime_types.h"
+#include "rc_error.h"
+#ifdef RA_LAB_HOST
+extern unsigned char *SHA256(const unsigned char *, size_t, unsigned char *);
+#else
+#include <openssl/sha.h>
+#endif
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef LAB_DIR
+#define LAB_DIR "/mnt/sdcard/cubegm/enhanced/ra/local/r36sx-lab"
+#endif
+static const char original_progress[] = LAB_DIR "/progress.v1";
+static const char readable_progress[] = LAB_DIR "/progress-readable.v1";
+static const char *progress = original_progress;
+static const char original_hash[] =
+    "d3e2e7b3f200dddd483904b91caa0baaa2970a3e413614cd4df9cfb9098b54ac";
+static const char expected_hash[] =
+    "469640e879ec66ed7c8bbaafbdbf6d11096abe5b7b8ec2f6501fdfe4bb4cb8f8";
+static const char *const conditions[] = {
+    "0xH0010>=1",
+    "M:0xH0010>=10",
+    "0xH0011=2_d0xH0011=1",
+    "0xH0014>d0xH0014.5.",
+    "R:0xH0018=1_0xH0014>d0xH0014.3.",
+    "0xH0011>=3_0xH0010>=20_0xH0012=100",
+};
+static const char *const popup_titles[] = {
+    "First Coin", "Coin Collector", "Next Chapter",
+    "Monster Hunter", "Untouchable", "Laboratory Master"
+};
+enum { COUNT = 6, NES_RAM_SIZE = 2048, ROM_MAX = 65536 };
+static const unsigned points[COUNT] = {1,5,5,5,10,10};
+static char identity[65];
+static unsigned durable, emitted;
+static rc_runtime_t runtime;
+static bool active;
+static unsigned warmup, head, size;
+static unsigned queue[COUNT];
+enum { SLIDE_MS = 220, POPUP_MS = 2250 };
+static uint64_t popup_end;
+static unsigned tone_sample;
+static uint32_t peek(uint32_t address, uint32_t bytes, void *userdata) {
+    const uint8_t *memory = userdata;
+    if (!memory || bytes < 1 || bytes > 4 || address >= NES_RAM_SIZE ||
+        bytes > NES_RAM_SIZE - address) return 0;
+    uint32_t value = 0;
+    for (uint32_t i = 0; i < bytes; i++) value |= (uint32_t)memory[address+i] << (i*8);
+    return value;
+}
+static int address_valid(uint32_t address) {
+    return address >= 0x10 && address <= 0x18;
+}
+
+static bool save_progress(unsigned mask) {
+    char temporary[4096];
+    if (snprintf(temporary, sizeof temporary, "%s.XXXXXX", progress) >= (int)sizeof temporary)
+        return false;
+    char directory[sizeof temporary];
+    strcpy(directory, progress);
+    char *slash = strrchr(directory, '/');
+    if (!slash) strcpy(directory, ".");
+    else if (slash == directory) slash[1] = '\0';
+    else *slash = '\0';
+    int parent = open(directory, O_RDONLY | O_DIRECTORY);
+    if (parent < 0) return false;
+    if (fsync(parent)) {
+        close(parent);
+        return false;
+    }
+    int fd = mkstemp(temporary);
+    if (fd < 0) {
+        close(parent);
+        return false;
+    }
+    FILE *fp = fdopen(fd, "w");
+    bool ok = fp && fprintf(fp, "R36SX-LAB-PROGRESS 1\nlocal-player\nr36sx-lab\nNES\n%s\n1\n%02x\n",
+                           identity, mask) > 0 && fflush(fp) == 0 && fsync(fd) == 0;
+    if (fp) { if (fclose(fp)) ok = false; }
+    else close(fd);
+    if (ok && rename(temporary, progress) == 0)
+        ok = fsync(parent) == 0;
+    else {
+        unlink(temporary);
+        ok = false;
+    }
+    close(parent);
+    return ok;
+}
+static FILE *open_regular(const char *path, size_t limit) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return NULL;
+    struct stat info;
+    FILE *file = fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
+                 info.st_size >= 0 && (uintmax_t)info.st_size <= limit ? fdopen(fd, "rb") : NULL;
+    if (!file) close(fd);
+    return file;
+}
+static unsigned load_progress(void) {
+    FILE *fp = open_regular(progress, 159);
+    if (!fp) return 0;
+    char expected[160], data[160];
+    int n = snprintf(expected, sizeof expected,
+                     "R36SX-LAB-PROGRESS 1\nlocal-player\nr36sx-lab\nNES\n%s\n1\n", identity);
+    size_t length = fread(data, 1, sizeof data - 1, fp);
+    fclose(fp);
+    data[length] = 0;
+    unsigned mask;
+    int used = 0;
+    if (n < 0 || strncmp(data, expected, (size_t)n) || length != (size_t)n + 3 ||
+        sscanf(data + n, "%2x%n", &mask, &used) != 1 || used != 2 ||
+        data[n+2] != '\n' || mask >= (1u << COUNT)) return 0;
+    return mask;
+}
+
+static uint64_t ticks_ms(void) {
+    struct timespec value;
+    if (clock_gettime(CLOCK_MONOTONIC, &value)) return 0;
+    return (uint64_t)value.tv_sec * 1000 + value.tv_nsec / 1000000;
+}
+
+static void unlock(const rc_runtime_event_t *event) {
+    if (event->type != RC_RUNTIME_EVENT_ACHIEVEMENT_TRIGGERED ||
+        event->id < 1 || event->id > COUNT) return;
+    unsigned index = event->id - 1, bit = 1u << index;
+    if ((durable | emitted) & bit) return;
+    emitted |= bit;
+    if (save_progress(durable | bit)) durable |= bit;
+    fprintf(stderr, "RA-LAB: %s [%s]\n", popup_titles[index],
+            durable & bit ? "local saved" : "local unsaved");
+    if (size < COUNT) queue[(head + size++) % COUNT] = index;
+}
+
+static bool lines_match(void) {
+    FILE *fp = open_regular(LAB_DIR "/lab.def", 1024);
+    if (!fp) return false;
+    const char *headers[] = {"R36SX-LAB-DEF 1", "r36sx-lab", "NES", identity};
+    bool valid = true;
+    for (unsigned i = 0; valid && i < COUNT + 4; i++) {
+        const char *expected = i < 4 ? headers[i] : conditions[i-4];
+        char line[128];
+        size_t n = strlen(expected);
+        valid = fgets(line, sizeof line, fp) && strlen(line) == n + 1 && !memcmp(line, expected, n) &&
+                line[n] == '\n' && line[n+1] == '\0';
+    }
+    valid = valid && fgetc(fp) == EOF && !ferror(fp);
+    fclose(fp);
+    return valid;
+}
+
+void ra_lab_open(const char *core, const void *data, size_t bytes, const char *loaded_path) {
+    ra_lab_close();
+    const char *name = core ? strrchr(core, '/') : NULL;
+    name = name ? name + 1 : core;
+    if (!name || strcmp(name, "fceumm_libretro.so")) return;
+    enum { LAB_ROM_BYTES = 24592 };
+    unsigned char hash[32];
+    if (data) {
+        if (bytes != LAB_ROM_BYTES) return;
+        SHA256(data, bytes, hash);
+    } else {
+        if (!loaded_path || bytes != 0) return;
+        /* Full-path cores open the effective path themselves. Verify that
+         * path, including a content-patched temporary file if present. */
+        FILE *file = open_regular(loaded_path, LAB_ROM_BYTES);
+        if (!file) return;
+        unsigned char *rom = malloc(LAB_ROM_BYTES);
+        bool read_ok = rom && fread(rom, 1, LAB_ROM_BYTES, file) == LAB_ROM_BYTES &&
+                       fgetc(file) == EOF && !ferror(file);
+        fclose(file);
+        if (read_ok) SHA256(rom, LAB_ROM_BYTES, hash);
+        free(rom);
+        if (!read_ok) return;
+    }
+    for (size_t i = 0; i < sizeof hash; i++) snprintf(identity + i*2, 3, "%02x", hash[i]);
+    bool original = !strcmp(identity, original_hash);
+    if ((!original && strcmp(identity, expected_hash)) || !lines_match()) return;
+    progress = original_progress;
+    durable = load_progress();
+    if (!original) {
+        progress = readable_progress;
+        durable |= load_progress();
+    }
+    rc_runtime_init(&runtime);
+    active = true;
+    for (unsigned i = 0; i < COUNT; i++) {
+        if (!(durable & (1u << i)) &&
+            rc_runtime_activate_achievement(&runtime, i + 1, conditions[i], NULL, 0) != RC_OK) {
+            ra_lab_close();
+            return;
+        }
+    }
+    rc_runtime_validate_addresses(&runtime, unlock, address_valid);
+    warmup = 6;
+    fprintf(stderr, "RA-LAB: loaded; durable mask %02x\n", durable);
+}
+
+void ra_lab_close(void) {
+    if (active) rc_runtime_destroy(&runtime);
+    active = false;
+    durable = emitted = head = size = warmup = 0;
+    popup_end = 0;
+    tone_sample = 0;
+}
+
+void ra_lab_discontinuity(void) {
+    if (!active) return;
+    rc_runtime_reset(&runtime);
+    warmup = 6;
+}
+
+void ra_lab_tick(const void *ram, size_t bytes) {
+    if (!active) return;
+    if (warmup) --warmup;
+    else if (ram && bytes == NES_RAM_SIZE && (durable | emitted) != 63)
+        rc_runtime_do_frame(&runtime, unlock, peek, (void *)ram, NULL);
+    if (!size) return;
+    uint64_t now = ticks_ms();
+    if (popup_end && popup_end <= now) {
+        head = (head + 1) % COUNT;
+        --size;
+        popup_end = 0;
+    }
+    if (size && !popup_end) {
+        popup_end = now + POPUP_MS;
+        tone_sample = 1;
+    }
+}
+
+bool ra_lab_active(void) { return active; }
+
+bool ra_lab_notification(void) {
+    return active && popup_end != 0;
+}
+
+static void text(uint16_t *pixels, int width, int x, int y,
+                 const char *label, const unsigned char *font, uint16_t color) {
+    for (; *label && x < width; ++label, x += 8)
+        for (int row = 0; row < 8; row++)
+            for (int column = 0; column < 8 && x + column < width; column++)
+                if (font[(unsigned char)*label * 8 + row] & (0x80 >> column))
+                    pixels[(y + row) * width + x + column] = color;
+}
+
+void ra_lab_draw(uint16_t *pixels, int width, int height, const unsigned char *font) {
+    if (!ra_lab_notification() || width < 212 || height < 40) return;
+    unsigned index = queue[head];
+    unsigned bit = 1u << index;
+    uint64_t now = ticks_ms();
+    unsigned remaining = popup_end > now ? (unsigned)(popup_end - now) : 0;
+    if (remaining > POPUP_MS) remaining = POPUP_MS;
+    unsigned age = POPUP_MS - remaining;
+    unsigned phase = age < remaining ? age : remaining;
+    if (phase > SLIDE_MS) phase = SLIDE_MS;
+    unsigned inv = SLIDE_MS - phase;
+    int box_width = 40 + (int)strlen(popup_titles[index]) * 8;
+    int left = width - box_width +
+        (int)((unsigned)box_width * inv * inv / (SLIDE_MS * SLIDE_MS));
+    for (int y = 0; y < 32; y++) {
+        static const int inset[] = {8, 6, 4, 3, 2, 1, 1, 0};
+        int edge = y < 16 ? y : 31 - y;
+        int start = edge < 8 ? inset[edge] : 0;
+        for (int x = start; x < box_width && left + x < width; x++)
+            pixels[(y + 8) * width + left + x] =
+                edge == 0 || x == start ? 0xB67E : 0x18E7;
+    }
+    static const uint16_t badge_colors[] = {0xFDC4,0x47B9,0x9CDF,0x85F1,0xFF2C,0xE43B};
+    for (int y = 0; y < 20; y++)
+        for (int x = 0; x < 20 && left + 9 + x < width; x++)
+            if (x + y >= 5 && x + y < 34 && x - y < 15 && y - x < 15)
+                pixels[(y + 14) * width + left + 9 + x] =
+                    durable & bit ? badge_colors[index] : 0x7BEF;
+    char digit[2] = {(char)('1' + index), '\0'};
+    text(pixels, width, left + 15, 20, digit, font, 0x0841);
+    text(pixels, width, left + 35, 20, popup_titles[index], font, 0xFFFF);
+}
+
+static int16_t saturated(int value) {
+    if (value > 32767) return 32767;
+    if (value < -32768) return -32768;
+    return (int16_t)value;
+}
+
+void ra_lab_mix(int16_t *left, int16_t *right, unsigned rate) {
+    if (!tone_sample || rate < 8000 || rate > 192000) return;
+    unsigned duration = rate * 18 / 100;
+    unsigned offset = tone_sample++ - 1;
+    if (offset >= duration) { tone_sample = 0; return; }
+    unsigned frequency = offset < duration / 2 ? 660 : 880;
+    unsigned phase = (offset * frequency * 4 / rate) % 4;
+    unsigned attack = rate / 100;
+    unsigned gain = offset < attack ? offset * 1500 / attack
+                                   : (duration - offset) * 1500 / duration;
+    int wave = phase < 2 ? (int)gain : -(int)gain;
+    *left = saturated(*left + wave);
+    *right = saturated(*right + wave);
+}

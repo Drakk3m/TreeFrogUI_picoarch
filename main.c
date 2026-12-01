@@ -30,6 +30,7 @@ static const char *picoarch_for_core(const char *core) {
 }
 #define LAUNCH_FILE "/tmp/frogui_launch.txt"
 #include "core.h"
+#include "ra_lab.h"
 #include "config.h"
 #include "content.h"
 #include "frogui_settings.h"
@@ -1197,6 +1198,7 @@ int main(int argc, char **argv) {
 		core_frame_time_tick();
 #ifdef PLATFORM_SF3000
 		if (g_rw_buf && rewind_held() && rewind_back()) {
+			ra_lab_discontinuity();
 			current_core.retro_run();          /* render restored frame */
 		} else {
 			static int rw_fc = 0;
@@ -1207,6 +1209,9 @@ int main(int argc, char **argv) {
 			++sf_run_n;
 			#endif
 			current_core.retro_run();
+			if (ra_lab_active())
+				ra_lab_tick(current_core.retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM),
+				            current_core.retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM));
 			/* capture every REWIND_INTERVAL frames — per-frame serialize is too
 			 * heavy (chops audio) and drains the ring too fast. */
 			if (g_rw_buf && (++rw_fc % REWIND_INTERVAL) == 0)
