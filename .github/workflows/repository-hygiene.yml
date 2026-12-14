@@ -3,7 +3,7 @@ name: Repository Hygiene Guardian
 on:
   workflow_dispatch:
   schedule:
-    - cron: '17 11 * * *'
+    - cron: '17 11 * * 1'
   push:
     branches:
       - main
@@ -14,7 +14,7 @@ permissions:
 
 concurrency:
   group: repository-hygiene
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   audit:
