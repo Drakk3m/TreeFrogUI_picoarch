@@ -33,6 +33,19 @@ int main(int argc, char **argv)
     assert(!SIZE("0xH0=1.2.", RA_V1_BYTE));
     assert(!SIZE("0xH0=1", ALL | (1u << 6)));
 
+    const unsigned commercial = RA_V1_AUTHORIZED_DIRECT;
+    assert(SIZE("0xH0010=1S0xM0011=1", commercial));
+    assert(SIZE("P:0xH0010=0_0x0012=h1234", commercial));
+    assert(SIZE("0xX07fc=1", commercial));
+    assert(SIZE("p0xH0010=1", commercial));
+    assert(!SIZE("0xX07fd=1", commercial));
+    assert(!SIZE("0x07ff=1", commercial));
+    assert(!SIZE("I:0xH0=1_0xH1=1", commercial));
+    assert(!SIZE("0xH0=1::0xH1=1", commercial));
+    assert(!SIZE("0xH0=1_", commercial));
+    assert(!SIZE("0xH0!", commercial));
+    assert(!SIZE("1=1", commercial));
+
     char terms[1025] = "0xH0=1";
     for (unsigned i = 1; i < 32; ++i) strcat(terms, "_0xH0=1");
     assert(ra_v1_nes_trigger_size(terms, strlen(terms), ALL));

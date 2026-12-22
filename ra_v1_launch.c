@@ -432,15 +432,27 @@ static bool definition(struct ra_v1_package *pkg, Json *j, const char *game,
     Token *p = payload(j, "definition", true);
     Token *key = field(p, "set"), *auth = field(p, "authorization"), *req = field(p, "requires");
     Token *features = field(req, "features"), *rows = field(p, "achievements");
-    if (!shape(p, 6) || strcmp(str(p, "game_id"), game) || !content(field(p, "content"), hash) ||
+    bool commercial = !strcmp(ns, "ra.official");
+    Token *ra = field(p, "ra");
+    if (!shape(p, commercial ? 7 : 6) || strcmp(str(p, "game_id"), game) || !content(field(p, "content"), hash) ||
         !shape(key, 3) || strcmp(str(key, "namespace"), ns) || strcmp(str(key, "set_id"), set) ||
         number(field(key, "revision")) != revision || !shape(auth, 3) ||
-        strcmp(str(auth, "mode"), "original-local") || !sized(str(auth, "license"), 80) ||
+        strcmp(str(auth, "mode"), commercial ? "authorized" : "original-local") || !sized(str(auth, "license"), 80) ||
         !sized(str(auth, "provenance"), 240) || !shape(req, 2) ||
-        strcmp(str(req, "provider"), "nes-system-ram-v1") || !features || features->type != '[' ||
+        strcmp(str(req, "provider"), commercial ? "rcheevos" : "nes-system-ram-v1") || !features || features->type != '[' ||
         !rows || rows->type != '[' || !rows->count || rows->count > RA_V1_ACHIEVEMENTS) return false;
     static const char *names[] = {"byte", "delta", "measured", "reset-if", "hitcount"};
-    unsigned mask = 0;
+    if (commercial) {
+        const char *ra_hash = str(ra, "hash");
+        uint32_t game_id = number(field(ra, "game_id"));
+        char set_name[32];
+        snprintf(set_name, sizeof set_name, "game-%u", (unsigned)game_id);
+        if (revision < 2 || !shape(ra, 2) || !game_id || strcmp(set, set_name) ||
+            strlen(ra_hash) != 32 || strspn(ra_hash, "0123456789abcdef") != 32 ||
+            strcmp(str(auth, "license"), "authorized-offline") || features->count)
+            return false;
+    }
+    unsigned mask = commercial ? RA_V1_AUTHORIZED_DIRECT : 0;
     for (Token *v = features + 1; v < features + features->end; v += v->end) {
         if (v->type != '"') return false;
         unsigned i = 0;
@@ -454,7 +466,10 @@ static bool definition(struct ra_v1_package *pkg, Json *j, const char *game,
         const char *ach = str(row, "id"), *condition = str(row, "condition");
         if (!shape(row, 2) || !id(ach)) return false;
         size_t size = ra_v1_nes_trigger_size(condition, strlen(condition), mask);
-        if (!size || size > RA_V1_NES_SET_BUDGET - budget) return false;
+        if (!size || size > RA_V1_NES_SET_BUDGET - budget) {
+            fprintf(stderr, "RA-V1: achievement %s rejected by NES condition or allocation policy\n", ach);
+            return false;
+        }
         budget += size;
         pkg->triggers[i] = (struct ra_v1_trigger){.id = ach, .condition = condition, .title = ach};
     }
@@ -642,7 +657,8 @@ static bool find_definition(int base, const char *game, const char *hash, const 
         if (++seen > SCAN_LIMIT) { clean = false; break; }
         const char *label = ns->d_name;
         const char *suffix = !strncmp(label, "diagnostic.", 11) ? label + 11 :
-                             !strncmp(label, "local.", 6) ? label + 6 : "";
+                             !strncmp(label, "local.", 6) ? label + 6 :
+                             !strcmp(label, "ra.official") ? "official" : "";
         if (!id(suffix) || strlen(label) > 64) continue;
         DIR *sets = listing(dirfd(namespaces), label);
         if (!sets) { clean = false; break; }
@@ -1113,6 +1129,21 @@ static bool count_identity(const char *path, const char *sha, void *data)
     }
     ra_v1_package_free(pkg);
     return bounded;
+}
+
+bool ra_v1_view_player_id(const char *root, char selected[37])
+{
+    *selected = 0;
+    int sd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (sd < 0) return false;
+    int base = directories(sd, "cubegm/enhanced/ra");
+    close(sd);
+    if (base < 0) return false;
+    char display[257], hash[65] = "";
+    bool valid = profile(base, selected, display, hash);
+    close(base);
+    if (!valid) *selected = 0;
+    return valid;
 }
 
 bool ra_v1_view_profile(const char *root, char display[257], char *avatar, size_t capacity)

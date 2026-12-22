@@ -1,6 +1,7 @@
 #include "ra_v1_nes.h"
 
 #include <string.h>
+#include <stdint.h>
 #include "rc_runtime_types.h"
 
 bool ra_v1_nes_provider(const char *core_sha256, unsigned console_id,
@@ -56,6 +57,7 @@ static bool operand(const char **cursor, bool literal_allowed, unsigned *feature
 
 static bool comparison(const char **cursor)
 {
+    if (!**cursor) return false;
     switch (*(*cursor)++) {
     case '=':
         return true;
@@ -64,15 +66,107 @@ static bool comparison(const char **cursor)
         if (**cursor == '=') ++*cursor;
         return true;
     case '!':
-        return *(*cursor)++ == '=';
+        if (**cursor != '=') return false;
+        ++*cursor;
+        return true;
     default:
         return false;
     }
 }
 
+/* A conservative native commercial policy. Every memory reference remains
+ * a direct static read from the verified 2 KiB provider; no I: pointers,
+ * external callbacks or unsupported arithmetic chains. The complete grammar
+ * is consumed before native preflight, including alternative groups. */
+static bool native_number(const char **cursor, unsigned base, uint32_t max,
+                          uint32_t *out)
+{
+    uint64_t value = 0;
+    unsigned digits = 0;
+    for (;;) {
+        unsigned c = (unsigned char)**cursor;
+        unsigned n = c >= '0' && c <= '9' ? c - '0' :
+                     c >= 'a' && c <= 'f' ? c - 'a' + 10 :
+                     c >= 'A' && c <= 'F' ? c - 'A' + 10 : 99;
+        if (n >= base) break;
+        if (++digits > (base == 16 ? 8u : 10u)) return false;
+        value = value * base + n;
+        if (value > max) return false;
+        ++*cursor;
+    }
+    if (!digits) return false;
+    *out = (uint32_t)value;
+    return true;
+}
+
+static bool direct_operand(const char **cursor, bool *reads_memory)
+{
+    const char *p = *cursor;
+    uint32_t value;
+    if (*p && strchr("dDpPbB~", *p)) ++p;
+    if (*p == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        p += 2;
+        unsigned width = 2;
+        if (*p && strchr("hHlLuUmMnNoOpPqQrRsStTkK", *p)) {
+            width = 1;
+            ++p;
+        } else if (*p && strchr("xXwWgGjJ", *p)) {
+            width = 4; /* 24-bit reads are shared as 32-bit by rcheevos. */
+            ++p;
+        } else if (*p && strchr("iI", *p)) {
+            ++p;
+        }
+        if (!native_number(&p, 16, RA_V1_NES_RAM_SIZE - width, &value)) return false;
+        *reads_memory = true;
+    } else {
+        if (p != *cursor) return false;
+        unsigned base = 10;
+        if (*p == 'h' || *p == 'H') { base = 16; ++p; }
+        if (!native_number(&p, base, UINT32_MAX, &value)) return false;
+    }
+    *cursor = p;
+    return true;
+}
+
+static size_t authorized_size(const char *condition, size_t length)
+{
+    char text[RA_V1_CONDITION_BYTES + 1];
+    if (!length || length >= sizeof text || memchr(condition, 0, length)) return 0;
+    memcpy(text, condition, length);
+    text[length] = 0;
+    const char *cursor = text;
+    bool reads_memory = false;
+    if (*cursor == 'S' || *cursor == 's') ++cursor;
+    for (unsigned terms = 0; terms < RA_V1_NES_TERMS; ++terms) {
+        if (*cursor && cursor[1] == ':') {
+            if (!strchr("PRZNOTMQCDprznotmqcd", *cursor)) return 0;
+            cursor += 2;
+        }
+        if (!direct_operand(&cursor, &reads_memory) ||
+            !comparison(&cursor) || !direct_operand(&cursor, &reads_memory)) return 0;
+        if (*cursor == '.') {
+            uint32_t hits;
+            ++cursor;
+            if (!native_number(&cursor, 10, RA_V1_NES_HITS, &hits) ||
+                !hits || *cursor++ != '.') return 0;
+        }
+        if (!*cursor) {
+            if (!reads_memory) return 0;
+            int bytes = rc_trigger_size(text);
+            return bytes > 0 && (unsigned)bytes <= RA_V1_NES_TRIGGER_BYTES ?
+                   (size_t)bytes : 0;
+        }
+        if (*cursor != '_' && *cursor != 'S' && *cursor != 's') return 0;
+        ++cursor;
+    }
+    return 0;
+}
+
 size_t ra_v1_nes_trigger_size(const char *condition, size_t length,
                              unsigned declared_features)
 {
+    if (declared_features == RA_V1_AUTHORIZED_DIRECT)
+        return condition ? authorized_size(condition, length) : 0;
     const unsigned supported = RA_V1_BYTE | RA_V1_DELTA | RA_V1_MEASURED |
                                RA_V1_RESET_IF | RA_V1_HITCOUNT;
     char text[RA_V1_CONDITION_BYTES + 1];
