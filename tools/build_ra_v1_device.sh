@@ -25,7 +25,8 @@ for source in ra_lab.c ra_v1_nes.c ra_v1_snapshot.c ra_v1_buffer.c ra_v1_launch.
   objects+=("$obj")
 done
 "$tc"ar rcs "$work/durable-runtime.a" "${objects[@]}"
-make -j4 -W core.c -W main.c -W menu.c platform=sf3000 BIN="$bin" \
+make platform=sf3000 libpicofe/.patched
+make -j4 -B -o libpicofe/.patched platform=sf3000 FROGUI_COMMON="$common" BIN="$bin" \
  CC="$tc"gcc SYSROOT="$sys" \
- CFLAGS="$flags -Wall -fdata-sections -ffunction-sections -I. -I$common -Ilibretro-common/include -I$sys/usr/include/SDL -D_GNU_SOURCE -DPICO_HOME_DIR='\"/.picoarch/\"' -DCONTENT_DIR='\"/mnt/SDCARD/Roms\"' -DUSE_C_SCALER -DPLATFORM_SF3000 -O2 -DNDEBUG" \
+ CFLAGS="$flags -Wall -fdata-sections -ffunction-sections -I. -I$common -Ilibretro-common/include -I$sys/usr/include/SDL -D_GNU_SOURCE -D_REENTRANT -DPICO_HOME_DIR='\"/.picoarch/\"' -DCONTENT_DIR='\"/mnt/SDCARD/Roms\"' -DUSE_C_SCALER -DPLATFORM_SF3000 -O2 -DNDEBUG" \
  LDFLAGS="$flags $work/durable-runtime.a $sys/usr/lib/libcrypto.a -lc -ldl -lgcc -lm -lSDL -lpng16 -lz -Wl,--gc-sections -lpthread $link_address" "$bin"
