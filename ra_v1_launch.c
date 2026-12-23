@@ -436,6 +436,9 @@ static bool definition(struct ra_v1_package *pkg, Json *j, const char *game,
     Token *key = field(p, "set"), *auth = field(p, "authorization"), *req = field(p, "requires");
     Token *features = field(req, "features"), *rows = field(p, "achievements");
     bool commercial = !strcmp(ns, "ra.official");
+    bool original = (!strncmp(ns, "local.", 6) && id(ns + 6)) ||
+                    (!strncmp(ns, "diagnostic.", 11) && id(ns + 11));
+    if (!commercial && !original) return false;
     Token *ra = field(p, "ra");
     if (!shape(p, commercial ? 7 : 6) || strcmp(str(p, "game_id"), game) || !content(field(p, "content"), hash) ||
         !shape(key, 3) || strcmp(str(key, "namespace"), ns) || strcmp(str(key, "set_id"), set) ||
@@ -659,10 +662,7 @@ static bool find_definition(int base, const char *game, const char *hash, const 
     while (clean && (ns = readdir(namespaces))) {
         if (++seen > SCAN_LIMIT) { clean = false; break; }
         const char *label = ns->d_name;
-        const char *suffix = !strncmp(label, "diagnostic.", 11) ? label + 11 :
-                             !strncmp(label, "local.", 6) ? label + 6 :
-                             !strcmp(label, "ra.official") ? "official" : "";
-        if (!id(suffix) || strlen(label) > 64) continue;
+        if (!id(label)) continue;
         DIR *sets = listing(dirfd(namespaces), label);
         if (!sets) { clean = false; break; }
         struct dirent *set;

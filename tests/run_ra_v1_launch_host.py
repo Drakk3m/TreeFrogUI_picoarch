@@ -87,6 +87,16 @@ def make_case(name):
                                   separators=(",", ":")).encode()).hexdigest()
         rel = definition.split("/definitions/v1/")[0] + "/definitions/v1/ra.official/game-123/2/" + definition.split("/")[-1]
         files[rel] = json.dumps(data).encode()
+    if name in ("generic-local-namespace", "unknown-namespace"):
+        data = json.loads(files.pop(definition))
+        body = data["payload"]
+        ns = "local.independent" if name == "generic-local-namespace" else "ra.unsupported"
+        body["set"]["namespace"] = ns
+        data["sha256"] = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        rel = definition.split("/definitions/v1/")[0] + "/definitions/v1/" + ns + "/" + body["set"]["set_id"] + "/1/" + definition.split("/")[-1]
+        # Remove mismatched old scope, otherwise the old progress fixture is irrelevant.
+        files = {path: value for path, value in files.items() if "/progress/" not in path}
+        files[rel] = json.dumps(data).encode()
     if name == "legacy":
         del files[definition]
         prefix = "cubegm/enhanced/ra/local/r36sx-lab/"
@@ -98,7 +108,7 @@ def make_case(name):
 
 for name in ("original", "second-game-uncompiled", "wrong-rom", "wrong-core",
              "missing-definition", "missing-profile", "invalid-profile", "ambiguous", "invalid-condition",
-             "original-no-ra-data", "duplicate-key", "corrupt-highest", "unicode-nfc", "unicode-decomposed", "unicode-invalid-byte", "unicode-invalid-scalar", "legacy", "authorized-v2-synthetic", "authorized-unsupported", "authorized-unapproved"):
+             "original-no-ra-data", "duplicate-key", "corrupt-highest", "unicode-nfc", "unicode-decomposed", "unicode-invalid-byte", "unicode-invalid-scalar", "legacy", "authorized-v2-synthetic", "authorized-unsupported", "authorized-unapproved", "generic-local-namespace", "unknown-namespace"):
     files, binary, rom = make_case(name)
     with TemporaryDirectory(dir=work, prefix="case-") as temp:
         staging = Path(temp) / "sd"
@@ -116,9 +126,9 @@ for name in ("original", "second-game-uncompiled", "wrong-rom", "wrong-core",
             trace = result.stdout + result.stderr
             print(f"\n{name}\n{trace}", flush=True)
             assert result.returncode == 0 and "launch gameplay advanced normally" in trace
-            if name in ("original", "authorized-v2-synthetic"):
+            if name in ("original", "authorized-v2-synthetic", "generic-local-namespace"):
                 assert trace.count("observed unlock ") == 6
-            if name in ("original", "second-game-uncompiled", "unicode-nfc", "authorized-v2-synthetic"):
+            if name in ("original", "second-game-uncompiled", "unicode-nfc", "authorized-v2-synthetic", "generic-local-namespace"):
                 assert "external package active" in trace and "RA-LAB: loaded" not in trace
             elif name == "legacy":
                 assert "RA-LAB: loaded" in trace and trace.count("[local saved]") == 6
@@ -130,7 +140,7 @@ for name in ("original", "second-game-uncompiled", "wrong-rom", "wrong-core",
             if name == "original":
                 assert "runtime active; persistence worker available" in report.read_text()
             if sanitized and name != "wrong-core":
-                expect = "accept" if name in ("original", "second-game-uncompiled", "unicode-nfc", "authorized-v2-synthetic") else "reject"
+                expect = "accept" if name in ("original", "second-game-uncompiled", "unicode-nfc", "authorized-v2-synthetic", "generic-local-namespace") else "reject"
                 subprocess.run([str(sanitized), str(sd), str(sd / rom), expect], check=True)
             print(f"PASS {name}", flush=True)
         finally:
