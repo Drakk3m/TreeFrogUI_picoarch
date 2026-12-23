@@ -57,6 +57,8 @@ def make_case(name):
         files[selection] = files[selection].replace(b'"version": 1', b'"version": 1, "version": 1')
     if name == "corrupt-highest":
         files[definition.replace("/1/", "/2/")] = b"corrupted"
+    if name == "missing-profile":
+        files = {path: data for path, data in files.items() if "/players/v1/" not in path}
     if name == "invalid-profile":
         files[selection] = b'{"kind":"selection","version":1,"payload":{"profile_id":"not-a-uuid"}}'
     if name == "ambiguous":
@@ -95,7 +97,7 @@ def make_case(name):
 
 
 for name in ("original", "second-game-uncompiled", "wrong-rom", "wrong-core",
-             "missing-definition", "invalid-profile", "ambiguous", "invalid-condition",
+             "missing-definition", "missing-profile", "invalid-profile", "ambiguous", "invalid-condition",
              "original-no-ra-data", "duplicate-key", "corrupt-highest", "unicode-nfc", "unicode-decomposed", "unicode-invalid-byte", "unicode-invalid-scalar", "legacy", "authorized-v2-synthetic", "authorized-unsupported", "authorized-unapproved"):
     files, binary, rom = make_case(name)
     with TemporaryDirectory(dir=work, prefix="case-") as temp:
@@ -122,6 +124,11 @@ for name in ("original", "second-game-uncompiled", "wrong-rom", "wrong-core",
                 assert "RA-LAB: loaded" in trace and trace.count("[local saved]") == 6
             else:
                 assert "launch evaluator active=0" in trace and "observed unlock " not in trace
+            report = sd / "RA-diagnostics-reports/last-ra-launch.txt"
+            if name in ("missing-profile", "invalid-profile"):
+                assert "selected profile absent or invalid" in report.read_text()
+            if name == "original":
+                assert "runtime active; persistence worker available" in report.read_text()
             if sanitized and name != "wrong-core":
                 expect = "accept" if name in ("original", "second-game-uncompiled", "unicode-nfc", "authorized-v2-synthetic") else "reject"
                 subprocess.run([str(sanitized), str(sd), str(sd / rom), expect], check=True)

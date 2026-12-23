@@ -410,6 +410,9 @@ struct ra_v1_package {
     struct ra_v1_progress progress;
     struct ra_v1_worker *worker;
     bool initialize_scope, known;
+#ifndef RA_V1_FRONTEND
+    int report_fd;
+#endif
 #ifdef RA_V1_FRONTEND
     char *descriptions[RA_V1_ACHIEVEMENTS];
     char *badges[RA_V1_ACHIEVEMENTS];
@@ -735,6 +738,7 @@ void ra_v1_package_free(struct ra_v1_package *package)
     if (!package) return;
 #ifndef RA_V1_FRONTEND
     ra_v1_worker_stop(package->worker);
+    if (package->report_fd >= 0) close(package->report_fd);
 #endif
     if (package->progress.directory >= 0) close(package->progress.directory);
     for (unsigned i = 0; i < package->count; ++i) {
@@ -927,6 +931,40 @@ static void load_metadata(int base, struct ra_v1_package *pkg, const char *game,
     fprintf(stderr, "RA-V1: notification metadata ready (%u badges)\n", loaded);
 }
 
+#ifndef RA_V1_FRONTEND
+/* One short per-launch report for the operator. Never write from FrogUI's
+ * read-only view or from the execution/evaluation loop. */
+static int launch_report(const char *root, const char *rom, const char *sha256)
+{
+    int sd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (sd < 0) return -1;
+    if (mkdirat(sd, "RA-diagnostics-reports", 0700) && errno != EEXIST) {
+        close(sd);
+        return -1;
+    }
+    int dir = openat(sd, "RA-diagnostics-reports", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    close(sd);
+    if (dir < 0) return -1;
+    int fd = openat(dir, "last-ra-launch.txt", O_WRONLY | O_CREAT | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0600);
+    close(dir);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || ftruncate(fd, 0)) {
+        close(fd);
+        return -1;
+    }
+    dprintf(fd, "ROM=%s\nContent SHA256=%s\n", rom, sha256);
+    return fd;
+}
+
+static void launch_status(int fd, const char *status)
+{
+    if (fd < 0) return;
+    dprintf(fd, "RA-V1: %s\n", status);
+    fsync(fd);
+}
+#endif
+
 static struct ra_v1_package *open_package(const char *root, const char *rom, const char *sha256, bool readonly, bool metadata)
 {
     if (!root || !rom || !sha256 || strlen(sha256) != 64 ||
@@ -949,22 +987,36 @@ static struct ra_v1_package *open_package(const char *root, const char *rom, con
     snprintf(file, sizeof file, "%s.json", key);
     struct ra_v1_package *pkg = calloc(1, sizeof *pkg);
     if (pkg) pkg->progress.directory = -1;
+#ifndef RA_V1_FRONTEND
+    if (pkg) pkg->report_fd = -1;
+#endif
     const char *failure = NULL;
     if (!pkg || !find_identity(base, rom, sha256, file, game)) failure = "identity absent or invalid";
-    else if (!profile(base, pkg->profile, pkg->display, NULL)) failure = "selected profile absent or invalid";
-    else if (!find_definition(base, game, sha256, file, pkg)) failure = "definition absent, invalid or ambiguous";
-    else if (!scope_key(pkg, sha256)) failure = "cannot establish progress scope";
     else {
-        for (unsigned i = 0; i < pkg->count; ++i) pkg->ids[i] = pkg->triggers[i].id;
-        recover_progress(base, pkg, readonly);
-        if (metadata) load_metadata(base, pkg, game, root);
+#ifndef RA_V1_FRONTEND
+        if (!readonly) pkg->report_fd = launch_report(root, rom, sha256);
+#endif
+        if (!profile(base, pkg->profile, pkg->display, NULL)) failure = "selected profile absent or invalid";
+        else if (!find_definition(base, game, sha256, file, pkg)) failure = "definition absent, invalid or ambiguous";
+        else if (!scope_key(pkg, sha256)) failure = "cannot establish progress scope";
+        else {
+            for (unsigned i = 0; i < pkg->count; ++i) pkg->ids[i] = pkg->triggers[i].id;
+            recover_progress(base, pkg, readonly);
+            if (metadata) load_metadata(base, pkg, game, root);
+        }
     }
     close(base);
     if (failure) {
         fprintf(stderr, "RA-V1: %s\n", failure);
+#ifndef RA_V1_FRONTEND
+        if (pkg) launch_status(pkg->report_fd, failure);
+#endif
         ra_v1_package_free(pkg);
         return NULL;
     }
+#ifndef RA_V1_FRONTEND
+    launch_status(pkg->report_fd, "package verified; awaiting live core memory provider");
+#endif
     fprintf(stderr, "RA-V1: verified %u definitions at revision %u\n", pkg->count, (unsigned)pkg->revision);
     return pkg;
 }
@@ -987,7 +1039,10 @@ bool ra_v1_package_activate(struct ra_v1_package *package, const char *core_sha2
 {
     bool active = package && ra_lab_open_v1(core_sha256, ram_size, package->triggers,
         package->count, package->features, observed, package);
-    if (!active) return false;
+    if (!active) {
+        if (package) launch_status(package->report_fd, "live provider or evaluator unavailable");
+        return false;
+    }
     if (package->initialize_scope) {
         int dir = package->progress.directory;
         enum ra_v1_write_result outcome = ra_v1_progress_create(&package->progress, dir,
@@ -1001,6 +1056,14 @@ bool ra_v1_package_activate(struct ra_v1_package *package, const char *core_sha2
     if (package->progress.directory >= 0)
         package->worker = ra_v1_worker_start(&package->progress);
     ra_lab_set_status(ra_v1_worker_status, package->worker);
+    if (package->report_fd >= 0) {
+        dprintf(package->report_fd, "Core SHA256=%s\nRAM bytes=%zu\nDefinitions=%u\n",
+                core_sha256, ram_size, package->count);
+        launch_status(package->report_fd, package->worker ? "runtime active; persistence worker available" :
+                      "runtime active; persistence unavailable");
+        close(package->report_fd);
+        package->report_fd = -1;
+    }
     fprintf(stderr, "RA-V1: external package active; definition storage %zu bytes; "
                     "rcheevos trigger preflight %zu bytes\n",
             sizeof(Json) + package->definition->allocated, package->trigger_bytes);
