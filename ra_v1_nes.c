@@ -136,22 +136,27 @@ static size_t authorized_size(const char *condition, size_t length)
     text[length] = 0;
     const char *cursor = text;
     bool reads_memory = false;
-    if (*cursor == 'S' || *cursor == 's') ++cursor;
+    bool alternate = *cursor == 'S' || *cursor == 's';
+    if (alternate) ++cursor;
     for (unsigned terms = 0; terms < RA_V1_NES_TERMS; ++terms) {
-        if (*cursor && cursor[1] == ':') {
+        bool flagged = *cursor && cursor[1] == ':';
+        if (flagged) {
             if (!strchr("PRZNOTMQCDprznotmqcd", *cursor)) return 0;
             cursor += 2;
         }
         if (!direct_operand(&cursor, &reads_memory) ||
             !comparison(&cursor) || !direct_operand(&cursor, &reads_memory)) return 0;
-        if (*cursor == '.') {
+        bool timed = *cursor == '.';
+        if (timed) {
             uint32_t hits;
             ++cursor;
             if (!native_number(&cursor, 10, RA_V1_NES_HITS, &hits) ||
                 !hits || *cursor++ != '.') return 0;
         }
         if (!*cursor) {
-            if (!reads_memory) return 0;
+            /* A bounded, standalone constant comparison with explicit hits
+             * needs no memory provider reads. Keep all normal runtime gates. */
+            if (!reads_memory && (terms || alternate || flagged || !timed)) return 0;
             int bytes = rc_trigger_size(text);
             return bytes > 0 && (unsigned)bytes <= RA_V1_NES_TRIGGER_BYTES ?
                    (size_t)bytes : 0;

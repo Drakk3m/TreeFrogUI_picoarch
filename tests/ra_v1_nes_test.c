@@ -45,6 +45,12 @@ int main(int argc, char **argv)
     assert(!SIZE("0xH0=1_", commercial));
     assert(!SIZE("0xH0!", commercial));
     assert(!SIZE("1=1", commercial));
+    assert(SIZE("2=2.60.", commercial));
+    assert(!SIZE("2=2.10000.", commercial));
+    assert(!SIZE("S2=2.60.", commercial));
+    assert(!SIZE("P:2=2.60.", commercial));
+    assert(!SIZE("2=2.60._2=2.60.", commercial));
+    assert(!SIZE("2=2.60.", ALL));
 
     char terms[1025] = "0xH0=1";
     for (unsigned i = 1; i < 32; ++i) strcat(terms, "_0xH0=1");
