@@ -430,7 +430,7 @@ static int by_id(const void *aa, const void *bb)
 }
 
 static bool definition(struct ra_v1_package *pkg, Json *j, const char *game,
-                       const char *hash, const char *ns, const char *set, uint32_t revision)
+                       const char *hash, const char *ns, const char *set, uint32_t revision, bool presentation)
 {
     Token *p = payload(j, "definition", true);
     Token *key = field(p, "set"), *auth = field(p, "authorization"), *req = field(p, "requires");
@@ -471,12 +471,17 @@ static bool definition(struct ra_v1_package *pkg, Json *j, const char *game,
     for (Token *row = rows + 1; row < rows + rows->end; row += row->end, ++i) {
         const char *ach = str(row, "id"), *condition = str(row, "condition");
         if (!shape(row, 2) || !id(ach)) return false;
-        size_t size = ra_v1_nes_trigger_size(condition, strlen(condition), mask);
-        if (!size || size > RA_V1_NES_SET_BUDGET - budget) {
-            fprintf(stderr, "RA-V1: achievement %s rejected by NES condition or allocation policy\n", ach);
-            return false;
+        if (!sized(condition, RA_V1_CONDITION_BYTES)) return false;
+        for (const unsigned char *c = (const unsigned char *)condition; *c; ++c)
+            if (*c < 33 || *c > 126) return false;
+        if (!presentation) {
+            size_t size = ra_v1_nes_trigger_size(condition, strlen(condition), mask);
+            if (!size || size > RA_V1_NES_SET_BUDGET - budget) {
+                fprintf(stderr, "RA-V1: achievement %s rejected by NES condition or allocation policy\n", ach);
+                return false;
+            }
+            budget += size;
         }
-        budget += size;
         pkg->triggers[i] = (struct ra_v1_trigger){.id = ach, .condition = condition, .title = ach};
     }
     qsort(pkg->triggers, rows->count, sizeof pkg->triggers[0], by_id);
@@ -652,7 +657,7 @@ static bool find_identity(int base, const char *rom, const char *hash, const cha
 }
 
 static bool find_definition(int base, const char *game, const char *hash, const char *file,
-                            struct ra_v1_package *pkg)
+                            struct ra_v1_package *pkg, bool presentation)
 {
     DIR *namespaces = listing(base, "definitions/v1");
     if (!namespaces) return false;
@@ -697,7 +702,7 @@ static bool find_definition(int base, const char *game, const char *hash, const 
                     int dir = subdir(dirfd(revisions), decimal);
                     Json *j = dir >= 0 ? read_json(dir, file) : NULL;
                     if (dir >= 0) close(dir);
-                    if (!definition(pkg, j, game, hash, label, set->d_name, highest)) {
+                    if (!definition(pkg, j, game, hash, label, set->d_name, highest, presentation)) {
                         discard(j);
                         clean = false;
                     }
@@ -996,12 +1001,15 @@ static struct ra_v1_package *open_package(const char *root, const char *rom, con
 #ifndef RA_V1_FRONTEND
         if (!readonly) pkg->report_fd = launch_report(root, rom, sha256);
 #endif
-        if (!profile(base, pkg->profile, pkg->display, NULL)) failure = "selected profile absent or invalid";
-        else if (!find_definition(base, game, sha256, file, pkg)) failure = "definition absent, invalid or ambiguous";
-        else if (!scope_key(pkg, sha256)) failure = "cannot establish progress scope";
+        const bool presentation = readonly && metadata;
+        const bool selected = profile(base, pkg->profile, pkg->display, NULL);
+        if (!selected && !presentation) failure = "selected profile absent or invalid";
+        else if (!find_definition(base, game, sha256, file, pkg, presentation))
+            failure = "definition absent, invalid or ambiguous";
+        else if (selected && !scope_key(pkg, sha256)) failure = "cannot establish progress scope";
         else {
             for (unsigned i = 0; i < pkg->count; ++i) pkg->ids[i] = pkg->triggers[i].id;
-            recover_progress(base, pkg, readonly);
+            if (selected) recover_progress(base, pkg, readonly);
             if (metadata) load_metadata(base, pkg, game, root);
         }
     }
