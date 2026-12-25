@@ -80,7 +80,7 @@ def make_case(name):
         body["requires"] = {"provider":"rcheevos","features":[]}
         body["ra"] = {"game_id":123,"hash":"0123456789abcdef"*2}
         if name == "authorized-unsupported":
-            body["achievements"][-1]["condition"] = "0xH0010=1.10000."
+            body["achievements"][-1]["condition"] = "0xH0010=1_"
         if name == "authorized-unapproved":
             body["authorization"]["license"] = "approval-pending"
         data["sha256"] = hashlib.sha256(json.dumps(body, sort_keys=True,

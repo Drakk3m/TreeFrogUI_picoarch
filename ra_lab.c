@@ -265,8 +265,9 @@ bool ra_lab_open_v1(const char *verified_core_digest, size_t ram_size,
         if (!trigger->id || !trigger->condition || !trigger->title ||
             (i && strcmp(ordered[i - 1].id, trigger->id) >= 0)) return false;
         size_t length = strnlen(trigger->condition, RA_V1_CONDITION_BYTES + 1);
-        size_t bytes = ra_v1_nes_trigger_size(trigger->condition, length);
-        if (!bytes || bytes > RA_V1_NES_SET_BUDGET - allocation) return false;
+        int bytes = ra_v1_nes_trigger_size(trigger->condition, length,
+            RA_V1_NES_SET_BUDGET - allocation);
+        if (bytes < 0) return false;
         allocation += bytes;
     }
 

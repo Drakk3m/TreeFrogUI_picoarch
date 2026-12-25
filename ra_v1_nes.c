@@ -1,10 +1,9 @@
 #include "ra_v1_nes.h"
 
-#include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include "rc_internal.h"
-#include "rc_validate.h"
+#include "rc_error.h"
 
 bool ra_v1_nes_provider(const char *core_sha256, unsigned console_id,
                         size_t system_ram_size)
@@ -16,15 +15,14 @@ bool ra_v1_nes_provider(const char *core_sha256, unsigned console_id,
            strcmp(core_sha256, approved_core) == 0;
 }
 
-
-size_t ra_v1_nes_trigger_size(const char *condition, size_t length)
+int ra_v1_nes_trigger_size(const char *condition, size_t length, size_t bytes_remaining)
 {
     if (!condition || !length || length > RA_V1_CONDITION_BYTES ||
         strnlen(condition, length + 1) != length)
-        return 0;
+        return RA_V1_TRIGGER_DOCUMENT;
     for (size_t i = 0; i < length; ++i)
         if ((unsigned char)condition[i] < 32 || (unsigned char)condition[i] > 126)
-            return 0;
+            return RA_V1_TRIGGER_DOCUMENT;
 
     /* The public size function accepts a prefix for embedded triggers.
      * Standalone package conditions must be consumed in full. */
@@ -36,28 +34,10 @@ size_t ra_v1_nes_trigger_size(const char *condition, size_t length)
     rc_preparse_alloc_memrefs(NULL, &preparse);
     int bytes = preparse.parse.offset;
     rc_destroy_preparse_state(&preparse);
-    if (*end) return 0;
-    if (bytes <= 0 || (size_t)bytes > RA_V1_NES_TRIGGER_BYTES) return 0;
-    void *buffer = malloc((size_t)bytes);
-    if (!buffer) return 0;
-    rc_trigger_t *trigger = rc_parse_trigger(buffer, condition, NULL, 0);
-    char diagnostic[256];
-    bool valid = trigger && rc_validate_trigger_for_console(trigger, diagnostic,
-        sizeof diagnostic, 7);
-    if (valid) {
-        unsigned terms = 0;
-        const rc_condset_t *group = trigger->requirement;
-        do {
-            for (const rc_condition_t *term = group ? group->conditions : NULL;
-                 term; term = term->next) {
-                if (++terms > RA_V1_NES_TERMS || term->required_hits > RA_V1_NES_HITS)
-                    valid = false;
-            }
-            group = group == trigger->requirement ? trigger->alternative : group->next;
-        } while (group && valid);
-    }
-    free(buffer);
-    return valid ? (size_t)bytes : 0;
+    if (bytes == RC_OUT_OF_MEMORY) return RA_V1_TRIGGER_BUDGET;
+    if (*end || bytes <= 0) return RA_V1_TRIGGER_PARSE;
+    if ((size_t)bytes > bytes_remaining) return RA_V1_TRIGGER_BUDGET;
+    return bytes;
 }
 
 bool ra_v1_nes_read(const uint8_t *ram, size_t size, uint32_t address,

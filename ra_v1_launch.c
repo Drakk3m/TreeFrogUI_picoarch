@@ -475,9 +475,12 @@ static bool definition(struct ra_v1_package *pkg, Json *j, const char *game,
         for (const unsigned char *c = (const unsigned char *)condition; *c; ++c)
             if (*c < 32 || *c > 126) return false;
         if (!presentation) {
-            size_t size = ra_v1_nes_trigger_size(condition, strlen(condition));
-            if (!size || size > RA_V1_NES_SET_BUDGET - budget) {
-                fprintf(stderr, "RA-V1: achievement %s rejected by native NES validation or allocation policy\n", ach);
+            int size = ra_v1_nes_trigger_size(condition, strlen(condition),
+                RA_V1_NES_SET_BUDGET - budget);
+            if (size < 0) {
+                fprintf(stderr, "RA-V1: achievement %s rejected: %s\n", ach,
+                    size == RA_V1_TRIGGER_BUDGET ? "native set allocation budget" :
+                    size == RA_V1_TRIGGER_PARSE ? "native parse error" : "invalid condition document");
                 return false;
             }
             budget += size;

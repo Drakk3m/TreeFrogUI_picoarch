@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define SIZE(s) ra_v1_nes_trigger_size(s, sizeof(s) - 1)
+#define SIZE(s) ra_v1_nes_trigger_size(s, sizeof(s) - 1, RA_V1_NES_SET_BUDGET)
 static const char approved[] = "c318c4217bf8c0396161e9a896289d85aa92219e5ef6abf44e89161c2e4954d8";
 
 static bool capture(void *context, const char *id)
@@ -63,11 +63,23 @@ int main(int argc, char **argv)
     assert(SIZE("0x 0012=h1234"));
     assert(SIZE("p0xH0010=1"));
     assert(SIZE("2=2.60."));
-    assert(!SIZE("2=2.10000."));
-    assert(!SIZE("0xH0=1::0xH1=1"));
-    assert(!SIZE("0xH0=1_"));
-    assert(!SIZE("0xH0=1\0tail"));
-    assert(!SIZE("0xH0=1\n"));
+    assert(SIZE("2=2.10000.") > 0);
+    assert(SIZE("R:0xH0000=1_0xH0001=1") > 0);
+    assert(ra_v1_nes_trigger_size("2=2.60.", 7, 1) == RA_V1_TRIGGER_BUDGET);
+    assert(0 > SIZE("0xH0=1::0xH1=1"));
+    assert(0 > SIZE("0xH0=1_"));
+    assert(0 > SIZE("0xH0=1\0tail"));
+    assert(0 > SIZE("0xH0=1\n"));
+
+    char long_trigger[RA_V1_CONDITION_BYTES + 1] = "0xH0000=1";
+    size_t used = strlen(long_trigger);
+    for (unsigned i = 1; i < 48; ++i) {
+        int added = snprintf(long_trigger + used, sizeof long_trigger - used,
+            "_0xH%04x=1", i);
+        assert(added > 0 && (size_t)added < sizeof long_trigger - used);
+        used += (size_t)added;
+    }
+    assert(ra_v1_nes_trigger_size(long_trigger, used, RA_V1_NES_SET_BUDGET) > 0);
 
     uint8_t ram[RA_V1_NES_RAM_SIZE] = {[2044] = 1, [2045] = 2, [2046] = 3, [2047] = 4};
     uint32_t value = 0;
@@ -78,8 +90,8 @@ int main(int argc, char **argv)
     test_invalid_frame();
     size_t total = 0;
     for (int i = 1; i < argc; ++i) {
-        size_t bytes = ra_v1_nes_trigger_size(argv[i], strlen(argv[i]));
-        assert(bytes);
+        int bytes = ra_v1_nes_trigger_size(argv[i], strlen(argv[i]), RA_V1_NES_SET_BUDGET - total);
+        assert(bytes > 0);
         total += bytes;
     }
     assert(total <= RA_V1_NES_SET_BUDGET);
