@@ -83,10 +83,8 @@ source = source[:start] + '''    struct ra_v1_snapshot snapshot;
     struct retro_game_info game = {snapshot.path, NULL, 0, NULL};
     if (!load_game(&game)) die("Core rejected verified snapshot");
     const char *approved = "c318c4217bf8c0396161e9a896289d85aa92219e5ef6abf44e89161c2e4954d8";
-    unsigned features = RA_V1_BYTE | RA_V1_DELTA | RA_V1_HITCOUNT |
-                        RA_V1_MEASURED | RA_V1_RESET_IF;
-    assert(!ra_lab_open_v1("wrong-core", 2048, definitions, COUNT, features, capture_unlock, NULL));
-    assert(!ra_lab_open_v1(approved, 2049, definitions, COUNT, features, capture_unlock, NULL));
+    assert(!ra_lab_open_v1("wrong-core", 2048, definitions, COUNT, capture_unlock, NULL));
+    assert(!ra_lab_open_v1(approved, 2049, definitions, COUNT, capture_unlock, NULL));
     const char *ids[COUNT];
     for (size_t i = 0; i < COUNT; ++i) ids[i] = definitions[i].id;
     if (!strcmp(argv[2], "original.nes")) {
@@ -98,7 +96,7 @@ source = source[:start] + '''    struct ra_v1_snapshot snapshot;
         capture_slot("a.json", "initial-a");
     }
     assert(ra_lab_open_v1(approved, get_memory_size(RETRO_MEMORY_SYSTEM_RAM),
-                          definitions, COUNT, features, capture_unlock, NULL));
+                          definitions, COUNT, capture_unlock, NULL));
 ''' + source[end:]
 source = source.replace("    ra_lab_close();\n    ram = NULL;", """    ra_lab_discontinuity();
     ra_lab_tick(ram, NES_RAM_SIZE);
@@ -118,7 +116,7 @@ PY
 
 cc -g -O1 -Wall -Wextra -fsanitize=address,undefined -no-pie \
     -I"$ssl" -I"$root" -I"$root/libretro-common/include" -I"$root/libpicofe" \
-    -I"$rc/include" -I"$rc/src/rhash" -DRA_LAB_HOST \
+    -I"$rc/include" -I"$rc/src/rcheevos" -I"$rc/src/rhash" -DRA_LAB_HOST \
     effective-host.c "$root/ra_v1_snapshot.c" "$root/ra_v1_nes.c" "$root/ra_lab.c" \
     "$root/ra_v1_progress.c" "$root/ra_v1_slots.c" "$root/libpicofe/fonts.c" "$rc"/src/rcheevos/*.c "$rc"/src/rc_compat.c \
     "$rc"/src/rc_util.c "$rc"/src/rhash/*.c -lm -ldl -l:libcrypto.so.3 -o effective-host

@@ -17,7 +17,7 @@ struct ra_v1_trigger {
 typedef bool (*ra_v1_unlock_callback)(void *context, const char *id);
 bool ra_lab_open_v1(const char *verified_core_digest, size_t ram_size,
                     const struct ra_v1_trigger *ordered, size_t count,
-                    unsigned features, ra_v1_unlock_callback save, void *context);
+                    ra_v1_unlock_callback save, void *context);
 
 void ra_lab_set_status(enum ra_v1_event_state (*status)(void *, const char *), void *context);
 

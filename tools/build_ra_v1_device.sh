@@ -21,7 +21,7 @@ for source in ra_lab.c ra_v1_nes.c ra_v1_snapshot.c ra_v1_buffer.c ra_v1_launch.
   "$rc"/src/rcheevos/*.c "$rc"/src/rc_compat.c "$rc"/src/rc_util.c "$rc"/src/rhash/md5.c; do
   obj="$work/$(basename "$source" .c).o"
   "$tc"gcc $flags -D_GNU_SOURCE -Wall -Wextra -O2 -fdata-sections -ffunction-sections \
-         -I$common -I"$rc/include" -c "$source" -o "$obj"
+         -I$common -I"$rc/include" -I"$rc/src/rcheevos" -c "$source" -o "$obj"
   objects+=("$obj")
 done
 "$tc"ar rcs "$work/durable-runtime.a" "${objects[@]}"

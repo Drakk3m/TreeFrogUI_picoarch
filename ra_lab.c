@@ -68,8 +68,34 @@ static int address_valid(uint32_t address) {
     return address >= 0x10 && address <= 0x18;
 }
 
-static int general_address_valid(uint32_t address) {
-    return address < RA_V1_NES_RAM_SIZE;
+/* rcheevos shares memory references between achievements. Hold every event
+ * until the entire frame has finished reading. A bad read invalidates this
+ * runtime instance, including its shared delta/prior state and hit counters. */
+struct checked_frame {
+    const uint8_t *ram;
+    size_t bytes;
+    bool invalid;
+    uint32_t address, width;
+};
+static bool frame_unlocks[RA_V1_ACHIEVEMENTS];
+
+static uint32_t checked_peek(uint32_t address, uint32_t width, void *context)
+{
+    struct checked_frame *frame = context;
+    uint32_t value;
+    if (frame->invalid) return 0;
+    if (ra_v1_nes_read(frame->ram, frame->bytes, address, width, &value)) return value;
+    frame->invalid = true;
+    frame->address = address;
+    frame->width = width;
+    return 0;
+}
+
+static void stage_unlock(const rc_runtime_event_t *event)
+{
+    if (event->type == RC_RUNTIME_EVENT_ACHIEVEMENT_TRIGGERED &&
+        event->id && event->id <= general_count)
+        frame_unlocks[event->id - 1] = true;
 }
 
 static bool save_progress(unsigned mask) {
@@ -227,7 +253,7 @@ void ra_lab_open(const char *core, const void *data, size_t bytes, const char *l
 
 bool ra_lab_open_v1(const char *verified_core_digest, size_t ram_size,
                     const struct ra_v1_trigger *ordered, size_t count,
-                    unsigned features, ra_v1_unlock_callback save, void *context) {
+                    ra_v1_unlock_callback save, void *context) {
     ra_lab_close();
     if (!ra_v1_nes_provider(verified_core_digest, 7, ram_size) || !ordered ||
         !count || count > sizeof general_seen / sizeof general_seen[0] || !save)
@@ -239,7 +265,7 @@ bool ra_lab_open_v1(const char *verified_core_digest, size_t ram_size,
         if (!trigger->id || !trigger->condition || !trigger->title ||
             (i && strcmp(ordered[i - 1].id, trigger->id) >= 0)) return false;
         size_t length = strnlen(trigger->condition, RA_V1_CONDITION_BYTES + 1);
-        size_t bytes = ra_v1_nes_trigger_size(trigger->condition, length, features);
+        size_t bytes = ra_v1_nes_trigger_size(trigger->condition, length);
         if (!bytes || bytes > RA_V1_NES_SET_BUDGET - allocation) return false;
         allocation += bytes;
     }
@@ -255,7 +281,6 @@ bool ra_lab_open_v1(const char *verified_core_digest, size_t ram_size,
         general_seen[i] = ordered[i].durable;
         general_durable[i] = ordered[i].durable;
     }
-    rc_runtime_validate_addresses(&runtime, unlock, general_address_valid);
     general = ordered;
     general_count = count;
     general_save = save;
@@ -298,7 +323,24 @@ void ra_lab_tick(const void *ram, size_t bytes) {
         return;
     }
     if (warmup) --warmup;
-    else if (ram && bytes == NES_RAM_SIZE && (general || (durable | emitted) != 63))
+    else if (general) {
+        struct checked_frame frame = { .ram = ram, .bytes = bytes };
+        memset(frame_unlocks, 0, general_count * sizeof frame_unlocks[0]);
+        rc_runtime_do_frame(&runtime, stage_unlock, checked_peek, &frame, NULL);
+        if (frame.invalid) {
+            fprintf(stderr, "RA-V1: invalid NES read at 0x%08x width %u; evaluator disabled for this launch\n",
+                    (unsigned)frame.address, (unsigned)frame.width);
+            ra_lab_close();
+            return;
+        }
+        /* rcheevos iterates its achievement list in reverse activation order. */
+        for (size_t i = general_count; i > 0; --i) {
+            if (!frame_unlocks[i - 1]) continue;
+            rc_runtime_event_t event = { .id = (uint32_t)i,
+                .type = RC_RUNTIME_EVENT_ACHIEVEMENT_TRIGGERED };
+            unlock(&event);
+        }
+    } else if (ram && bytes == NES_RAM_SIZE && (durable | emitted) != 63)
         rc_runtime_do_frame(&runtime, unlock, peek, (void *)ram, NULL);
     if (!size) return;
     uint64_t now = ticks_ms();

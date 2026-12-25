@@ -402,7 +402,7 @@ static bool profile(int base, char selected[37], char display[257], char avatar_
 
 struct ra_v1_package {
     Json *definition;
-    unsigned count, features;
+    unsigned count;
     uint32_t revision;
     char profile[37], display[257];
     char scope_key[65], scope[640];
@@ -458,7 +458,7 @@ static bool definition(struct ra_v1_package *pkg, Json *j, const char *game,
             strcmp(str(auth, "license"), "authorized-offline") || features->count)
             return false;
     }
-    unsigned mask = commercial ? RA_V1_AUTHORIZED_DIRECT : 0;
+    unsigned mask = 0;
     for (Token *v = features + 1; v < features + features->end; v += v->end) {
         if (v->type != '"') return false;
         unsigned i = 0;
@@ -473,11 +473,11 @@ static bool definition(struct ra_v1_package *pkg, Json *j, const char *game,
         if (!shape(row, 2) || !id(ach)) return false;
         if (!sized(condition, RA_V1_CONDITION_BYTES)) return false;
         for (const unsigned char *c = (const unsigned char *)condition; *c; ++c)
-            if (*c < 33 || *c > 126) return false;
+            if (*c < 32 || *c > 126) return false;
         if (!presentation) {
-            size_t size = ra_v1_nes_trigger_size(condition, strlen(condition), mask);
+            size_t size = ra_v1_nes_trigger_size(condition, strlen(condition));
             if (!size || size > RA_V1_NES_SET_BUDGET - budget) {
-                fprintf(stderr, "RA-V1: achievement %s rejected by NES condition or allocation policy\n", ach);
+                fprintf(stderr, "RA-V1: achievement %s rejected by native NES validation or allocation policy\n", ach);
                 return false;
             }
             budget += size;
@@ -490,7 +490,6 @@ static bool definition(struct ra_v1_package *pkg, Json *j, const char *game,
     discard(pkg->definition);
     pkg->definition = j;
     pkg->count = rows->count;
-    pkg->features = mask;
     pkg->trigger_bytes = budget;
     pkg->revision = revision;
     return true;
@@ -1046,7 +1045,7 @@ static bool observed(void *context, const char *id)
 bool ra_v1_package_activate(struct ra_v1_package *package, const char *core_sha256, size_t ram_size)
 {
     bool active = package && ra_lab_open_v1(core_sha256, ram_size, package->triggers,
-        package->count, package->features, observed, package);
+        package->count, observed, package);
     if (!active) {
         if (package) launch_status(package->report_fd, "live provider or evaluator unavailable");
         return false;

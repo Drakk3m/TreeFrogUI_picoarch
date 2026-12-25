@@ -9,3 +9,13 @@ A full device link includes ra_lab.c, ra_v1_launch.c, ra_v1_snapshot.c, ra_v1_ne
 The reader currently covers exact plain raw NES associations and printable ASCII package strings. It fails closed for non-ASCII or Unicode-escaped strings until target NFC normalization is available. Optional archive or alternate content identity fields are outside this adapter. Documents are limited to 192 KiB, depth 10 and 2,048 tokens in ra_v1_launch.c and ra_v1_limits.h. Traversal considers at most 4,096 directory entries per scan. The provider file on the SD cannot authorize a core or memory region. Optional artwork and metadata do not participate in activation. An unavailable sealed handoff keeps ordinary launch available. Physical support for memfd sealing and the target runtime's dynamic linker remain to be verified.
 
 Milestone A observes session unlocks only. It does not open or update v1 progress slots. Gallery and Home remain on their prior readers.
+
+## RA-K09 native NES evaluator
+
+The launch path preserves the exact condition bytes. The pinned rcheevos parser consumes the complete condition and supplies a parsed trigger to its NES validator. PicoArch checks its existing condition, term, hit, trigger-size and total allocation limits on the parsed result. ASCII space is permitted so the native 16-bit operand spelling is retained. Other whitespace and control bytes remain invalid.
+
+The approved FCEUmm provider exposes exactly the live 2 KiB of NES system RAM. Every rcheevos read checks the effective address and width before assembling the little-endian value. The provider does not infer a RAM mirror, mapper RAM, or another region. rcheevos handles operand widths and transforms.
+
+Unlock callbacks are staged in a fixed-size frame buffer. A failed read discards all staged events and destroys that launch's evaluator, including the shared memory references, previous values and hit counters. The game keeps running. Relaunch starts a fresh evaluator with the recovered durable scope. No new-progress writes, badges or popups are emitted from an invalid evaluation. Previously durable unlocks and already queued writes from earlier valid frames are retained.
+
+This is fail-closed for an indirect address temporarily outside the qualified view. A later implementation can consider recoverable per-evaluation state isolation only after the pinned runtime's shared state and target costs are measured. Native validator diagnostics are currently admission failures, including upstream authoring warnings. The old six-achievement laboratory path stays separate as an accepted regression fixture.

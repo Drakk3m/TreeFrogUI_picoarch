@@ -3,16 +3,8 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include "ra_v1_limits.h"
-
-enum ra_v1_nes_feature {
-    RA_V1_BYTE = 1u << 0,
-    RA_V1_DELTA = 1u << 1,
-    RA_V1_MEASURED = 1u << 2,
-    RA_V1_RESET_IF = 1u << 3,
-    RA_V1_HITCOUNT = 1u << 4,
-    RA_V1_AUTHORIZED_DIRECT = 1u << 8
-};
 
 #define RA_V1_NES_RAM_SIZE 2048u
 #define RA_V1_NES_TERMS 32u
@@ -24,7 +16,9 @@ enum ra_v1_nes_feature {
 bool ra_v1_nes_provider(const char *core_sha256, unsigned console_id,
                         size_t system_ram_size);
 /* Returns the rcheevos allocation size, or zero for an inadmissible trigger. */
-size_t ra_v1_nes_trigger_size(const char *condition, size_t length,
-                             unsigned declared_features);
+size_t ra_v1_nes_trigger_size(const char *condition, size_t length);
+
+bool ra_v1_nes_read(const uint8_t *ram, size_t size, uint32_t address,
+                    uint32_t width, uint32_t *value);
 
 #endif

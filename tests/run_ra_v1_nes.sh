@@ -9,9 +9,9 @@ trap 'rm -f -- "$tmp/check"; rmdir -- "$tmp"' EXIT
 
 cc -std=c99 -D_POSIX_C_SOURCE=200809L -g -O1 -Wall -Wextra \
    -fsanitize=address,undefined -no-pie \
-   -I"$root" -I"$rc/include" "$root/tests/ra_v1_nes_test.c" "$root/ra_v1_nes.c" \
+   -I"$root" -I"$rc/include" -I"$rc/src/rcheevos" "$root/tests/ra_v1_nes_test.c" "$root/ra_v1_nes.c" "$root/ra_lab.c" \
    "$rc"/src/rcheevos/*.c "$rc"/src/rc_compat.c "$rc"/src/rc_util.c \
-   "$rc"/src/rhash/md5.c -lm -o "$tmp/check"
+   "$rc"/src/rhash/md5.c -lm -pthread -lcrypto -o "$tmp/check"
 
 UBSAN_OPTIONS=halt_on_error=1 python3 - "$fixture" "$tmp/check" <<'PY'
 import json
