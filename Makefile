@@ -1,3 +1,4 @@
+FROGUI_COMMON ?= ../FrogUI/common
 # Global definitions
 platform   ?= unix
 
@@ -12,7 +13,7 @@ BIN       = picoarch
 
 CFLAGS     += -Wall
 CFLAGS     += -fdata-sections -ffunction-sections -DPICO_HOME_DIR='"/.picoarch/"' -flto
-CFLAGS     += -I./ -I./libretro-common/include/ -I../FrogUI/common $(shell $(SYSROOT)/usr/bin/sdl-config --cflags)
+CFLAGS     += -I./ -I./libretro-common/include/ -I$(FROGUI_COMMON) $(shell $(SYSROOT)/usr/bin/sdl-config --cflags)
 
 LDFLAGS    = -lc -ldl -lgcc -lm -lSDL -lpng16 -lz -Wl,--gc-sections -flto
 
@@ -118,7 +119,7 @@ ifeq ($(MMENU), 1)
 endif
 
 CFLAGS += $(EXTRA_CFLAGS)
-CFLAGS += -I../FrogUI/common
+CFLAGS += -I$(FROGUI_COMMON)
 
 SOFILES = $(foreach core,$(CORES),$(core)_libretro.so)
 
@@ -141,8 +142,8 @@ plat_sf3000.o: plat_sdl.c
 hwdisp.o: hwdisp.c hwdisp.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-i18n.o: ../FrogUI/common/i18n.c ../FrogUI/common/i18n.h
-	$(CC) $(CFLAGS) -c -o $@ ../FrogUI/common/i18n.c
+i18n.o: $(FROGUI_COMMON)/i18n.c $(FROGUI_COMMON)/i18n.h
+	$(CC) $(CFLAGS) -c -o $@ $(FROGUI_COMMON)/i18n.c
 
 frogui_settings.o: frogui_settings.c frogui_settings.h
 	$(CC) $(CFLAGS) -c -o $@ $<

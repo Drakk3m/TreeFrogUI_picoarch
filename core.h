@@ -65,6 +65,9 @@ bool disc_switch_index(unsigned index);
 bool disc_replace_index(unsigned index, const char *content_path);
 
 void core_extract_name(const char* core_file, char *buf, size_t len);
+bool core_ra_buffer_environment(unsigned command, void *data);
+void *core_load_library(const char *path, int flags);
+void core_close_library(void *handle);
 int core_open(const char *corefile, const char* tag_name);
 void core_load(void);
 int core_load_content(struct content *content);
@@ -73,5 +76,10 @@ void core_unload_content(void);
 const char **core_extensions(void);
 void core_unload(void);
 void core_frame_time_tick(void);
+void core_run_forward_frame(void);
+void core_ra_audio_starvation(void);
+bool core_restore_state(const void *data, size_t size);
+void core_reset_game(void);
+void core_render_rewind_frame(void);
 
 #endif
