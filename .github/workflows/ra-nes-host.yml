@@ -1,0 +1,38 @@
+name: Offline NES runtime host tests
+on:
+  pull_request:
+    paths:
+      - 'ra_*.c'
+      - 'ra_*.h'
+      - 'core.c'
+      - 'tests/**'
+      - '.github/workflows/ra-nes-host.yml'
+permissions:
+  contents: read
+jobs:
+  nes-runtime-host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: RetroAchievements/rcheevos
+          ref: e9ca3694c862b61235595176dac4b22677848c93
+          path: pinned-rcheevos
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Drakk3m/TreeFrogUI-Enhanced
+          ref: bcf427b84425cf535fc8ceb90bcd8ea235287b42
+          path: pinned-enhanced
+          persist-credentials: false
+      - name: Test the native evaluator and checked-memory failure isolation
+        run: bash tests/run_ra_v1_nes.sh pinned-rcheevos pinned-enhanced/docs/contracts/achievements/v1/fixtures/reference-sd.zip
+      - name: Test atomic slot replacement and storage faults
+        run: |
+          work=$(mktemp -d)
+          cc -g -O1 -fsanitize=address,undefined -no-pie -I. \
+            tests/ra_v1_slots_test.c ra_v1_slots.c \
+            -Wl,--wrap=fsync,--wrap=write -o "$work/slots"
+          UBSAN_OPTIONS=halt_on_error=1 "$work/slots"
