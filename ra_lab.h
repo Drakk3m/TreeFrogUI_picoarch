@@ -14,10 +14,15 @@ struct ra_v1_trigger {
     bool durable;
     const uint16_t *badge_rgb565;
 };
+typedef bool (*ra_v1_read_callback)(void *, uint32_t, uint32_t, uint32_t *);
 typedef bool (*ra_v1_unlock_callback)(void *context, const char *id);
 bool ra_lab_open_v1(const char *verified_core_digest, size_t ram_size,
                     const struct ra_v1_trigger *ordered, size_t count,
                     ra_v1_unlock_callback save, void *context);
+
+bool ra_lab_open_mapped(const struct ra_v1_trigger *ordered, size_t count,
+                        ra_v1_unlock_callback save, void *context);
+void ra_lab_tick_mapped(ra_v1_read_callback read, void *context);
 
 void ra_lab_set_status(enum ra_v1_event_state (*status)(void *, const char *), void *context);
 

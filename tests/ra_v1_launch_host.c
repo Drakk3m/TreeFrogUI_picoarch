@@ -3,6 +3,8 @@
 #include <time.h>
 #include "core.h"
 #include "ra_lab.h"
+#include "ra_v1_snapshot.h"
+#include <errno.h>
 #include "rc_runtime.h"
 #include <malloc.h>
 #include <inttypes.h>
@@ -22,6 +24,10 @@ void core_log_cb(enum retro_log_level level, const char *fmt, ...) {
 static bool env(unsigned command, void *value)
 {
     if (core_ra_buffer_environment(command, value)) return true;
+    if (command == RETRO_ENVIRONMENT_GET_CAN_DUPE) {
+        *(bool *)value = true;
+        return true;
+    }
     if (command == RETRO_ENVIRONMENT_GET_LOG_INTERFACE) {
         ((struct retro_log_callback *)value)->log = core_log_cb;
         return true;
@@ -49,6 +55,15 @@ static void press(unsigned id)
 }
 #define BIND(name) do { current_core.retro_##name = dlsym(handle, "retro_" #name); assert(current_core.retro_##name); } while (0)
 #define SET(name, callback) do { void (*set)(retro_##name##_t) = dlsym(handle, "retro_set_" #name); assert(set); set(callback); } while (0)
+bool __real_ra_v1_snapshot_open(const char *, struct ra_v1_snapshot *);
+bool __wrap_ra_v1_snapshot_open(const char *path, struct ra_v1_snapshot *snapshot)
+{
+    if (!getenv("RA_TEST_STOCK")) return __real_ra_v1_snapshot_open(path, snapshot);
+    *snapshot = (struct ra_v1_snapshot){.fd = -1};
+    errno = ENOSYS;
+    return false;
+}
+
 static uint64_t frame_count, frame_ns;
 void __real_rc_runtime_do_frame(rc_runtime_t *, rc_runtime_event_handler_t, rc_runtime_peek_t, void *, void *);
 static uint64_t monotonic_ns(void)
@@ -110,6 +125,13 @@ int main(int argc, char **argv)
         for (unsigned i = 0; i < sizeof pixels / sizeof pixels[0]; ++i) drawn += pixels[i] != 0;
         assert(audible && drawn);
         printf("launch notification: %u overlay pixels, audible PCM\n", drawn);
+    }
+    if (!strcmp(mode, "mapped") || !strcmp(mode, "baseline")) {
+        core_reset_game();
+        assert(core_restore_state(before, size));
+        advance(25);
+        press(RETRO_DEVICE_ID_JOYPAD_A);
+        goto complete;
     }
     if (!strcmp(mode, "partial")) goto complete;
     if (!strcmp(mode, "restore")) {

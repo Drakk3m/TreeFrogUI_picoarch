@@ -1390,6 +1390,7 @@ static void *sf3000_audio_thread_fn(void *unused)
 			have_chunk = 1;
 		} else if (primed && avail < SF3000_ACHUNK) {
 			if (++short_polls >= SF3000_AGRACE_POLLS) {
+                core_ra_audio_starvation();
 				primed = 0;
 				short_polls = 0;
 				next_us = 0;

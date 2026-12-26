@@ -4,6 +4,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
+#include <time.h>
+#include <inttypes.h>
 #include <sys/types.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -12,6 +15,8 @@
 #include "ra_lab.h"
 #include "ra_v1_launch.h"
 #include "ra_v1_nes.h"
+#include "ra_v1_provider.h"
+#include "ra_platform_v1.h"
 #include "ra_v1_snapshot.h"
 #include "ra_v1_buffer.h"
 #ifndef RA_V1_SD_ROOT
@@ -57,14 +62,132 @@ static struct ra_v1_buffer ra_v1_buffer;
 static struct retro_game_info_ext ra_v1_extended;
 static bool ra_v1_nes_buffer_offered;
 
+static enum ra_provider ra_provider;
+static struct retro_memory_descriptor ra_descriptors[32];
+static struct retro_memory_map ra_map = {ra_descriptors, 0};
+static struct ra_memory_view ra_memory;
+static unsigned ra_console;
+static bool ra_memory_dirty, ra_mbc5, ra_supports_achievements;
+
+static unsigned ra_audio_starvations;
+static unsigned ra_profile_audio;
+
+void core_ra_audio_starvation(void)
+{
+    if (__atomic_load_n(&ra_profile_audio, __ATOMIC_RELAXED))
+        __atomic_fetch_add(&ra_audio_starvations, 1, __ATOMIC_RELAXED);
+}
+
+static struct {
+    int mode;
+    uint64_t load_ns, frames, wall_ns, worst_ns, evaluator_ns, evaluated_frames;
+} ra_perf;
+static uint64_t ra_time(clockid_t clock)
+{
+    struct timespec ts;
+    return clock_gettime(clock, &ts) ? 0 : (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+static void ra_perf_start(void)
+{
+    __atomic_store_n(&ra_profile_audio, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&ra_audio_starvations, 0, __ATOMIC_RELAXED);
+    memset(&ra_perf, 0, sizeof ra_perf);
+    int fd = open(RA_V1_SD_ROOT "/RA-diagnostics-reports/measure-ra",
+        O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st;
+    char mode[8] = {0};
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size < sizeof mode &&
+            read(fd, mode, sizeof mode - 1) > 0) {
+        if (!strcmp(mode, "on\n") || !strcmp(mode, "on\r\n") || !strcmp(mode, "on")) ra_perf.mode = 1;
+        if (!strcmp(mode, "off\n") || !strcmp(mode, "off\r\n") || !strcmp(mode, "off")) ra_perf.mode = 2;
+    }
+    close(fd);
+    if (ra_perf.mode) {
+        ra_perf.load_ns = ra_time(CLOCK_MONOTONIC);
+        __atomic_store_n(&ra_profile_audio, 1, __ATOMIC_RELAXED);
+    }
+}
+
+static void ra_perf_report(void)
+{
+    __atomic_store_n(&ra_profile_audio, 0, __ATOMIC_RELAXED);
+    if (!ra_perf.mode || !ra_perf.frames) return;
+    int directory = open(RA_V1_SD_ROOT "/RA-diagnostics-reports",
+        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (directory < 0) return;
+    int fd = openat(directory, ra_perf.mode == 1 ? "last-ra-perf-on.txt" : "last-ra-perf-off.txt",
+        O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+    close(directory);
+    if (fd < 0) return;
+    struct stat st;
+    struct rusage usage;
+    long peak = getrusage(RUSAGE_SELF, &usage) ? -1 : usage.ru_maxrss;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && !ftruncate(fd, 0))
+        dprintf(fd, "mode=%s\ncore_sha256=%s\nload_ns=%" PRIu64
+            "\nforward_frames=%" PRIu64 "\nforward_wall_ns=%" PRIu64
+            "\nworst_forward_wall_ns=%" PRIu64 "\nmeasured_ra_frames=%" PRIu64
+            "\nra_thread_cpu_ns=%" PRIu64 "\nprocess_peak_rss_kib=%ld\naudio_starvations=%u\n",
+            ra_perf.mode == 1 ? "on" : "off", ra_v1_core_digest, ra_perf.load_ns,
+            ra_perf.frames, ra_perf.wall_ns, ra_perf.worst_ns, ra_perf.evaluated_frames,
+            ra_perf.evaluator_ns, peak, __atomic_load_n(&ra_audio_starvations, __ATOMIC_RELAXED));
+    close(fd);
+}
+
+static bool refresh_ra_memory(void)
+{
+    ra_memory_dirty = false;
+    if (!ra_supports_achievements || !current_core.retro_get_memory_data || !current_core.retro_get_memory_size)
+        return false;
+    return ra_memory_bind(&ra_memory, ra_provider, ra_console, &ra_map,
+        current_core.retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM),
+        current_core.retro_get_memory_data(RETRO_MEMORY_SAVE_RAM),
+        current_core.retro_get_memory_size(RETRO_MEMORY_SAVE_RAM), ra_mbc5);
+}
+
+static unsigned mapped_console(const char *path, const char *extension)
+{
+    const size_t root = strlen(RA_V1_SD_ROOT);
+    if (!extension || strncmp(path, RA_V1_SD_ROOT, root) || path[root] != '/') return 0;
+    const char *locator = path + root + 1;
+    if (ra_provider == RA_PROVIDER_VBA_NEXT && !strcasecmp(extension, ".gba") &&
+            ra_platform_v1_bind("gba", locator, 5, false)) return 5;
+    if (ra_provider == RA_PROVIDER_GAMBATTE &&
+            (!strcasecmp(extension, ".gb") || !strcasecmp(extension, ".gbc"))) {
+        if (ra_platform_v1_bind("gb", locator, 4, false)) return 4;
+        if (ra_platform_v1_bind("gbc", locator, 6, false)) return 6;
+    }
+    return 0;
+}
+
 bool core_ra_buffer_environment(unsigned command, void *data)
 {
     if (ra_v1_trust == RA_CORE_UNVERIFIED) return false;
+    if (command == RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS &&
+            (ra_provider == RA_PROVIDER_GAMBATTE || ra_provider == RA_PROVIDER_VBA_NEXT)) {
+        ra_supports_achievements = data && *(const bool *)data;
+        ra_memory_dirty = true;
+        return true;
+    }
+    if (command == RETRO_ENVIRONMENT_SET_MEMORY_MAPS &&
+            (ra_provider == RA_PROVIDER_GAMBATTE || ra_provider == RA_PROVIDER_VBA_NEXT)) {
+        const struct retro_memory_map *map = data;
+        ra_memory_dirty = true;
+        ra_map.num_descriptors = 0;
+        if (!map || !map->descriptors ||
+                map->num_descriptors > sizeof ra_descriptors / sizeof ra_descriptors[0])
+            return false;
+        memcpy(ra_descriptors, map->descriptors, map->num_descriptors * sizeof ra_descriptors[0]);
+        ra_map.num_descriptors = map->num_descriptors;
+        return true;
+    }
     if (command == RETRO_ENVIRONMENT_GET_GAME_INFO_EXT && data && ra_v1_extended.data) {
         *(const struct retro_game_info_ext **)data = &ra_v1_extended;
         return true;
     }
-    if (command != RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE || !data) return false;
+    if (ra_provider != RA_PROVIDER_FCEUMM ||
+        command != RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE || !data) return false;
     const struct retro_system_content_info_override *entry = data;
     /* This exact list and lifetime are from the approved FCEUmm binary. */
     if (!entry->extensions || strcmp(entry->extensions, "fds|nes|unf|unif") ||
@@ -84,12 +207,16 @@ void *core_load_library(const char *path, int flags)
     ra_v1_snapshot_close(&ra_v1_core);
     const char *name = strrchr(path, '/');
     name = name ? name + 1 : path;
-    if (strcmp(name, "fceumm_libretro.so")) return dlopen(path, flags);
+    ra_provider = RA_PROVIDER_NONE;
+    ra_supports_achievements = false;
+    ra_map.num_descriptors = 0;
+    if (!ra_provider_find(name, NULL)) return dlopen(path, flags);
 
     if (ra_v1_snapshot_open(path, &ra_v1_core)) {
-        if (ra_v1_nes_provider(ra_v1_core.sha256, 7, RA_V1_NES_RAM_SIZE)) {
+        if (ra_provider_find(name, ra_v1_core.sha256)) {
             void *handle = dlopen(ra_v1_core.path, flags);
             if (handle) {
+                ra_provider = ra_provider_find(name, ra_v1_core.sha256);
                 ra_v1_trust = RA_CORE_SEALED;
                 memcpy(ra_v1_core_digest, ra_v1_core.sha256, sizeof ra_v1_core_digest);
                 fprintf(stderr, "RA-V1: core trust sealed-v1\n");
@@ -103,18 +230,19 @@ void *core_load_library(const char *path, int flags)
      * The owner and installed environment are trusted. The pathname may
      * change between verification and loading, unlike the sealed route. */
     struct ra_v1_buffer installed;
-    bool approved = false;
+    enum ra_provider approved = RA_PROVIDER_NONE;
     if (ra_v1_buffer_open(path, &installed)) {
-        approved = ra_v1_nes_provider(installed.sha256, 7, RA_V1_NES_RAM_SIZE);
+        approved = ra_provider_find(name, installed.sha256);
         if (approved) memcpy(ra_v1_core_digest, installed.sha256, sizeof ra_v1_core_digest);
         ra_v1_buffer_close(&installed);
     }
     void *handle = dlopen(path, flags);
     if (handle && approved) {
+        ra_provider = approved;
         ra_v1_trust = RA_CORE_LOCAL_V1;
         fprintf(stderr, "RA-V1: core trust local-offline-v1 (installed file digest)\n");
     } else if (handle) {
-        fprintf(stderr, "RA-V1: installed FCEUmm core unapproved or unreadable\n");
+        fprintf(stderr, "RA-V1: installed core unapproved or unreadable\n");
     }
     return handle;
 }
@@ -982,6 +1110,7 @@ int core_load_content(struct content *content) {
 	char cheats_path[MAX_PATH] = {0};
 
 	DBG("DBG M5a: load_game_info (unzip if needed)\n");
+	ra_perf_start();
 	if (core_load_game_info(content, &game_info)) {
 		goto finish;
 	}
@@ -996,7 +1125,23 @@ int core_load_content(struct content *content) {
 	const struct retro_game_info ordinary = game_info;
 	const char *ordinary_path = ordinary.path;
 	const char *extension = strrchr(content->path, '.');
-	if (ra_v1_trust != RA_CORE_UNVERIFIED && ra_v1_nes_buffer_offered && ordinary_path &&
+    ra_console = ra_perf.mode == 2 ? 0 : mapped_console(content->path, extension);
+    ra_map.num_descriptors = 0;
+    ra_mbc5 = false;
+    /* Cartridge bus address limits: 8 MiB GB/GBC, 32 MiB GBA. */
+    size_t cartridge_limit = (ra_console == 5 ? 32u : 8u) * 1024u * 1024u;
+    if (ra_console && ordinary.data && ordinary.size <= cartridge_limit && ra_v1_buffer_copy(ordinary.data, ordinary.size, &ra_v1_buffer)) {
+        ra_v1_package = ra_v1_package_open_for_console(RA_V1_SD_ROOT, content->path,
+            ra_v1_buffer.sha256, ra_console);
+        if (ra_v1_package) {
+            if ((ra_console == 4 || ra_console == 6) && ra_v1_buffer.size > 0x149) {
+                const uint8_t *header = ra_v1_buffer.data;
+                ra_mbc5 = header[0x147] >= 0x19 && header[0x147] <= 0x1b;
+            }
+            game_info.data = ra_v1_buffer.data;
+            game_info.size = ra_v1_buffer.size;
+        } else ra_v1_buffer_close(&ra_v1_buffer);
+    } else if (ra_perf.mode != 2 && ra_v1_trust != RA_CORE_UNVERIFIED && ra_v1_nes_buffer_offered && ordinary_path &&
 	    !ordinary.data && extension && !strcasecmp(extension, ".nes") &&
 	    ra_v1_buffer_open(ordinary_path, &ra_v1_buffer)) {
 		ra_v1_package = ra_v1_package_open(RA_V1_SD_ROOT, content->path, ra_v1_buffer.sha256);
@@ -1009,7 +1154,7 @@ int core_load_content(struct content *content) {
 			};
 			fprintf(stderr, "RA-V1: verified private ROM buffer (%zu bytes)\n", game_info.size);
 		} else ra_v1_buffer_close(&ra_v1_buffer);
-	} else if (ra_v1_trust == RA_CORE_SEALED && ordinary_path && !ordinary.data &&
+	} else if (ra_perf.mode != 2 && ra_provider == RA_PROVIDER_FCEUMM && ra_v1_trust == RA_CORE_SEALED && ordinary_path && !ordinary.data &&
 	           ra_v1_snapshot_open(ordinary_path, &ra_v1_content)) {
 		ra_v1_package = ra_v1_package_open(RA_V1_SD_ROOT, content->path, ra_v1_content.sha256);
 		if (ra_v1_package) game_info.path = ra_v1_content.path;
@@ -1017,7 +1162,7 @@ int core_load_content(struct content *content) {
 	}
 	bool loaded = current_core.retro_load_game(&game_info);
 	ra_v1_extended = (struct retro_game_info_ext){0};
-	ra_v1_buffer_close(&ra_v1_buffer); /* negotiated persistent_data=false */
+	if (!ra_console) ra_v1_buffer_close(&ra_v1_buffer); /* retain mapped core buffer through unload */
 	if (!loaded && ra_v1_package) {
 		ra_v1_release_content();
 		game_info = ordinary;
@@ -1032,11 +1177,16 @@ int core_load_content(struct content *content) {
 			current_core.retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
 		size_t bytes = ram && current_core.retro_get_memory_size
 			? current_core.retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM) : 0;
-		if (!ra_v1_package_activate(ra_v1_package, ra_v1_core_digest, bytes))
+		if ((ra_console && !refresh_ra_memory()) ||
+            !ra_v1_package_activate(ra_v1_package, ra_v1_core_digest, bytes))
 			PA_WARN("RA-V1: live provider or evaluator unavailable\n");
-	} else {
+	} else if (ra_perf.mode != 2) {
 		ra_lab_open(core_path, game_info.data, game_info.size, game_info.path);
 	}
+    if (ra_perf.mode) {
+        uint64_t now = ra_time(CLOCK_MONOTONIC);
+        ra_perf.load_ns = now >= ra_perf.load_ns ? now - ra_perf.load_ns : 0;
+    }
 	DBG("DBG M5c: retro_load_game returned\n");
 	#ifdef PLATFORM_SF3000
 	fprintf(stderr, "TFDBG core_load_content done\n");
@@ -1114,6 +1264,7 @@ void core_apply_cheats(struct cheats *cheats) {
 }
 
 void core_unload_content(void) {
+    ra_perf_report();
 	ra_lab_close();
 	sram_write();
 
@@ -1163,15 +1314,35 @@ void core_unload(void) {
 
 void core_run_forward_frame(void)
 {
-	current_core.retro_run();
-	if (ra_lab_active())
+    uint64_t start = ra_perf.mode ? ra_time(CLOCK_MONOTONIC) : 0;
+    current_core.retro_run();
+    uint64_t cpu = ra_perf.mode && ra_lab_active() ? ra_time(CLOCK_THREAD_CPUTIME_ID) : 0;
+    if (ra_lab_active() && ra_console) {
+        if (ra_memory_dirty && !refresh_ra_memory()) ra_lab_close();
+        else ra_lab_tick_mapped(ra_memory_read, &ra_memory);
+    } else if (ra_lab_active())
 		ra_lab_tick(current_core.retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM),
 			    current_core.retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM));
+    if (start) {
+        uint64_t end = ra_time(CLOCK_MONOTONIC);
+        uint64_t elapsed = end >= start ? end - start : 0;
+        ++ra_perf.frames;
+        ra_perf.wall_ns += elapsed;
+        if (elapsed > ra_perf.worst_ns) ra_perf.worst_ns = elapsed;
+        if (cpu) {
+            uint64_t end = ra_time(CLOCK_THREAD_CPUTIME_ID);
+            if (end >= cpu) {
+                ra_perf.evaluator_ns += end - cpu;
+                ++ra_perf.evaluated_frames;
+            }
+        }
+    }
 }
 
 bool core_restore_state(const void *data, size_t size)
 {
 	if (!current_core.retro_unserialize(data, size)) return false;
+	ra_memory_dirty = true;
 	ra_lab_discontinuity();
 	return true;
 }
@@ -1179,6 +1350,7 @@ bool core_restore_state(const void *data, size_t size)
 void core_reset_game(void)
 {
 	current_core.retro_reset();
+	ra_memory_dirty = true;
 	ra_lab_discontinuity();
 }
 

@@ -77,6 +77,7 @@ const char **core_extensions(void);
 void core_unload(void);
 void core_frame_time_tick(void);
 void core_run_forward_frame(void);
+void core_ra_audio_starvation(void);
 bool core_restore_state(const void *data, size_t size);
 void core_reset_game(void);
 void core_render_rewind_frame(void);

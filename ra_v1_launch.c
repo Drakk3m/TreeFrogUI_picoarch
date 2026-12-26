@@ -326,9 +326,9 @@ static bool uuid(const char *text)
     return true;
 }
 
-static bool content(Token *t, const char *hash)
+static bool content(Token *t, const char *hash, unsigned console)
 {
-    return shape(t, 3) && number(field(t, "console_id")) == 7 &&
+    return shape(t, 3) && number(field(t, "console_id")) == console &&
            !strcmp(str(t, "method"), "raw-sha256-v1") && !strcmp(str(t, "sha256"), hash);
 }
 
@@ -402,7 +402,7 @@ static bool profile(int base, char selected[37], char display[257], char avatar_
 
 struct ra_v1_package {
     Json *definition;
-    unsigned count;
+    unsigned count, console;
     uint32_t revision;
     char profile[37], display[257];
     char scope_key[65], scope[640];
@@ -440,12 +440,12 @@ static bool definition(struct ra_v1_package *pkg, Json *j, const char *game,
                     (!strncmp(ns, "diagnostic.", 11) && id(ns + 11));
     if (!commercial && !original) return false;
     Token *ra = field(p, "ra");
-    if (!shape(p, commercial ? 7 : 6) || strcmp(str(p, "game_id"), game) || !content(field(p, "content"), hash) ||
+    if (!shape(p, commercial ? 7 : 6) || strcmp(str(p, "game_id"), game) || !content(field(p, "content"), hash, pkg->console) ||
         !shape(key, 3) || strcmp(str(key, "namespace"), ns) || strcmp(str(key, "set_id"), set) ||
         number(field(key, "revision")) != revision || !shape(auth, 3) ||
         strcmp(str(auth, "mode"), commercial ? "authorized" : "original-local") || !sized(str(auth, "license"), 80) ||
         !sized(str(auth, "provenance"), 240) || !shape(req, 2) ||
-        strcmp(str(req, "provider"), commercial ? "rcheevos" : "nes-system-ram-v1") || !features || features->type != '[' ||
+        strcmp(str(req, "provider"), commercial || pkg->console != 7 ? "rcheevos" : "nes-system-ram-v1") || !features || features->type != '[' ||
         !rows || rows->type != '[' || !rows->count || rows->count > RA_V1_ACHIEVEMENTS) return false;
     static const char *names[] = {"byte", "delta", "measured", "reset-if", "hitcount"};
     if (commercial) {
@@ -630,7 +630,7 @@ static void recover_progress(int base, struct ra_v1_package *pkg, bool readonly)
                 recovered, (unsigned)pkg->progress.generation);
 }
 
-static bool find_identity(int base, const char *rom, const char *hash, const char *file, char game[37])
+static bool find_identity(int base, const char *rom, const char *hash, const char *file, unsigned console, char game[37])
 {
     DIR *list = listing(base, "identities/v1");
     if (!list) return false;
@@ -647,8 +647,8 @@ static bool find_identity(int base, const char *rom, const char *hash, const cha
         Token *p = payload(j, "identity", false);
         if (p && !strcmp(str(p, "rom_path"), rom)) {
             clean = !*game && shape(p, 4) && !strcmp(str(p, "game_id"), entry->d_name) &&
-                content(field(p, "content"), hash) &&
-                ra_platform_v1_bind(str(p, "platform"), rom, 7, false);
+                content(field(p, "content"), hash, console) &&
+                ra_platform_v1_bind(str(p, "platform"), rom, console, false);
             if (clean) memcpy(game, entry->d_name, 37);
         }
         discard(j);
@@ -766,10 +766,10 @@ static bool scope_key(struct ra_v1_package *pkg, const char *hash)
     Token *set = field(def, "set");
     const char *digest = str(pkg->definition->tokens, "sha256");
     int length = snprintf(pkg->scope, sizeof pkg->scope,
-        "{\"content\":{\"console_id\":7,\"method\":\"raw-sha256-v1\",\"sha256\":\"%s\"},"
+        "{\"content\":{\"console_id\":%u,\"method\":\"raw-sha256-v1\",\"sha256\":\"%s\"},"
         "\"definition_sha256\":\"%s\",\"profile_id\":\"%s\","
         "\"set\":{\"namespace\":\"%s\",\"revision\":%u,\"set_id\":\"%s\"}}",
-        hash, digest, pkg->profile, str(set, "namespace"),
+        pkg->console, hash, digest, pkg->profile, str(set, "namespace"),
         (unsigned)pkg->revision, str(set, "set_id"));
     if (length < 0 || (size_t)length >= sizeof pkg->scope) return false;
     ra_v1_progress_digest(pkg->scope, (size_t)length, pkg->scope_key);
@@ -972,14 +972,17 @@ static void launch_status(int fd, const char *status)
 }
 #endif
 
-static struct ra_v1_package *open_package(const char *root, const char *rom, const char *sha256, bool readonly, bool metadata)
+static struct ra_v1_package *open_package(const char *root, const char *rom, const char *sha256, unsigned console, bool readonly, bool metadata)
 {
     if (!root || !rom || !sha256 || strlen(sha256) != 64 ||
         strspn(sha256, "0123456789abcdef") != 64) return NULL;
     size_t root_length = strlen(root);
     if (strncmp(root, rom, root_length) || rom[root_length] != '/') return NULL;
     rom += root_length + 1;
-    if (!safe_locator(rom) || !ra_platform_v1_bind("fc", rom, 7, false)) return NULL;
+    const char *platform = console == 7 ? "fc" : console == 4 ? "gb" :
+                           console == 5 ? "gba" : console == 6 ? "gbc" : NULL;
+    if (!platform || !safe_locator(rom) || !ra_platform_v1_bind(platform, rom, console, false))
+        return NULL;
     int root_dir = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (root_dir < 0) return NULL;
     int base = directories(root_dir, "cubegm/enhanced/ra");
@@ -988,17 +991,17 @@ static struct ra_v1_package *open_package(const char *root, const char *rom, con
     char serialized[160], key[65], file[70], game[37] = "";
     unsigned char hash[32];
     int n = snprintf(serialized, sizeof serialized,
-        "{\"console_id\":7,\"method\":\"raw-sha256-v1\",\"sha256\":\"%s\"}", sha256);
+        "{\"console_id\":%u,\"method\":\"raw-sha256-v1\",\"sha256\":\"%s\"}", console, sha256);
     SHA256((const unsigned char *)serialized, (size_t)n, hash);
     hex_sha(hash, key);
     snprintf(file, sizeof file, "%s.json", key);
     struct ra_v1_package *pkg = calloc(1, sizeof *pkg);
-    if (pkg) pkg->progress.directory = -1;
+    if (pkg) { pkg->progress.directory = -1; pkg->console = console; }
 #ifndef RA_V1_FRONTEND
     if (pkg) pkg->report_fd = -1;
 #endif
     const char *failure = NULL;
-    if (!pkg || !find_identity(base, rom, sha256, file, game)) failure = "identity absent or invalid";
+    if (!pkg || !find_identity(base, rom, sha256, file, console, game)) failure = "identity absent or invalid";
     else {
 #ifndef RA_V1_FRONTEND
         if (!readonly) pkg->report_fd = launch_report(root, rom, sha256);
@@ -1034,7 +1037,13 @@ static struct ra_v1_package *open_package(const char *root, const char *rom, con
 #ifndef RA_V1_FRONTEND
 struct ra_v1_package *ra_v1_package_open(const char *root, const char *rom, const char *sha256)
 {
-    return open_package(root, rom, sha256, false, true);
+    return ra_v1_package_open_for_console(root, rom, sha256, 7);
+}
+
+struct ra_v1_package *ra_v1_package_open_for_console(const char *root,
+    const char *rom, const char *sha256, unsigned console)
+{
+    return open_package(root, rom, sha256, console, false, true);
 }
 
 static bool observed(void *context, const char *id)
@@ -1045,10 +1054,11 @@ static bool observed(void *context, const char *id)
     return ra_v1_worker_queue(pkg->worker, id);
 }
 
-bool ra_v1_package_activate(struct ra_v1_package *package, const char *core_sha256, size_t ram_size)
+static bool activate(struct ra_v1_package *package, const char *core_sha256, size_t ram_size)
 {
-    bool active = package && ra_lab_open_v1(core_sha256, ram_size, package->triggers,
-        package->count, observed, package);
+    bool active = package && (package->console == 7 ?
+        ra_lab_open_v1(core_sha256, ram_size, package->triggers, package->count, observed, package) :
+        ra_lab_open_mapped(package->triggers, package->count, observed, package));
     if (!active) {
         if (package) launch_status(package->report_fd, "live provider or evaluator unavailable");
         return false;
@@ -1079,9 +1089,14 @@ bool ra_v1_package_activate(struct ra_v1_package *package, const char *core_sha2
             sizeof(Json) + package->definition->allocated, package->trigger_bytes);
     return true;
 }
+bool ra_v1_package_activate(struct ra_v1_package *package, const char *core_sha256, size_t ram_size)
+{
+    return activate(package, core_sha256, ram_size);
+}
+
 #endif
 #ifdef RA_V1_FRONTEND
-typedef bool (*identity_consumer)(const char *, const char *, void *);
+typedef bool (*identity_consumer)(const char *, const char *, unsigned, void *);
 
 static bool scan_identities(const char *root, identity_consumer visit, void *context)
 {
@@ -1106,9 +1121,11 @@ static bool scan_identities(const char *root, identity_consumer visit, void *con
             Token *p = payload(doc, "identity", false);
             Token *c = field(p, "content");
             const char *sha = str(c, "sha256"), *rom = str(p, "rom_path");
+            unsigned console = number(field(c, "console_id"));
             if (shape(p, 4) && !strcmp(str(p, "game_id"), game->d_name) &&
-                hex_digest(sha) && content(c, sha) && safe_locator(rom) &&
-                ra_platform_v1_bind(str(p, "platform"), rom, 7, false)) {
+                hex_digest(sha) && (console == 4 || console == 5 || console == 6 || console == 7) &&
+                content(c, sha, console) && safe_locator(rom) &&
+                ra_platform_v1_bind(str(p, "platform"), rom, console, false)) {
                 char key[65];
                 hash_token(c, key);
                 if (!strncmp(key, entry->d_name, 64)) {
@@ -1117,7 +1134,7 @@ static bool scan_identities(const char *root, identity_consumer visit, void *con
                     memcpy(digest, sha, sizeof digest);
                     discard(doc);
                     doc = NULL;
-                    clean = visit(locator, digest, context);
+                    clean = visit(locator, digest, console, context);
                 }
             }
             discard(doc);
@@ -1128,13 +1145,14 @@ static bool scan_identities(const char *root, identity_consumer visit, void *con
     return clean;
 }
 
-struct lookup_state { const char *rom; char digest[65]; };
-static bool locate(const char *rom, const char *sha, void *data)
+struct lookup_state { const char *rom; char digest[65]; unsigned console; };
+static bool locate(const char *rom, const char *sha, unsigned console, void *data)
 {
     struct lookup_state *lookup = data;
     if (strcmp(lookup->rom, rom)) return true;
     if (*lookup->digest) return false;
     memcpy(lookup->digest, sha, 65);
+    lookup->console = console;
     return true;
 }
 
@@ -1145,7 +1163,7 @@ bool ra_v1_view_open(const char *root, const char *rom, struct ra_v1_view *view)
     if (strncmp(root, rom, length) || rom[length] != '/') return false;
     struct lookup_state lookup = {.rom = rom + length + 1};
     if (!scan_identities(root, locate, &lookup) || !*lookup.digest) return false;
-    struct ra_v1_package *pkg = open_package(root, rom, lookup.digest, true, true);
+    struct ra_v1_package *pkg = open_package(root, rom, lookup.digest, lookup.console, true, true);
     if (!pkg) return false;
     Token *key = field(field(pkg->definition->tokens, "payload"), "set");
     view->known = pkg->known;
@@ -1177,13 +1195,13 @@ struct total_state {
     char seen[256][65];
 };
 
-static bool count_identity(const char *path, const char *sha, void *data)
+static bool count_identity(const char *path, const char *sha, unsigned console, void *data)
 {
     struct total_state *total = data;
     char full[1024];
     int count = snprintf(full, sizeof full, "%s/%s", total->root, path);
     if (count < 0 || (size_t)count >= sizeof full) return true;
-    struct ra_v1_package *pkg = open_package(total->root, full, sha, true, false);
+    struct ra_v1_package *pkg = open_package(total->root, full, sha, console, true, false);
     if (!pkg) return true;
     bool bounded = true;
     Token *key = field(field(pkg->definition->tokens, "payload"), "set");

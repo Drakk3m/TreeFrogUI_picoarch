@@ -74,6 +74,8 @@ static int address_valid(uint32_t address) {
 struct checked_frame {
     const uint8_t *ram;
     size_t bytes;
+    ra_v1_read_callback read;
+    void *context;
     bool invalid;
     uint32_t address, width;
 };
@@ -84,7 +86,8 @@ static uint32_t checked_peek(uint32_t address, uint32_t width, void *context)
     struct checked_frame *frame = context;
     uint32_t value;
     if (frame->invalid) return 0;
-    if (ra_v1_nes_read(frame->ram, frame->bytes, address, width, &value)) return value;
+    if (frame->read ? frame->read(frame->context, address, width, &value) :
+        ra_v1_nes_read(frame->ram, frame->bytes, address, width, &value)) return value;
     frame->invalid = true;
     frame->address = address;
     frame->width = width;
@@ -254,9 +257,18 @@ void ra_lab_open(const char *core, const void *data, size_t bytes, const char *l
 bool ra_lab_open_v1(const char *verified_core_digest, size_t ram_size,
                     const struct ra_v1_trigger *ordered, size_t count,
                     ra_v1_unlock_callback save, void *context) {
+    if (!ra_v1_nes_provider(verified_core_digest, 7, ram_size)) {
+        ra_lab_close();
+        return false;
+    }
+    return ra_lab_open_mapped(ordered, count, save, context);
+}
+
+bool ra_lab_open_mapped(const struct ra_v1_trigger *ordered, size_t count,
+                        ra_v1_unlock_callback save, void *context)
+{
     ra_lab_close();
-    if (!ra_v1_nes_provider(verified_core_digest, 7, ram_size) || !ordered ||
-        !count || count > sizeof general_seen / sizeof general_seen[0] || !save)
+    if (!ordered || !count || count > sizeof general_seen / sizeof general_seen[0] || !save)
         return false;
 
     size_t allocation = 0;
@@ -316,20 +328,21 @@ void ra_lab_discontinuity(void) {
     warmup = 6;
 }
 
-void ra_lab_tick(const void *ram, size_t bytes) {
+static void tick(const void *ram, size_t bytes, ra_v1_read_callback read, void *context)
+{
     if (!active) return;
-    if (general && (!ram || bytes != RA_V1_NES_RAM_SIZE)) {
+    if (general && !read && (!ram || bytes != RA_V1_NES_RAM_SIZE)) {
         fprintf(stderr, "RA-V1: live NES RAM no longer matches the provider\n");
         ra_lab_close();
         return;
     }
     if (warmup) --warmup;
     else if (general) {
-        struct checked_frame frame = { .ram = ram, .bytes = bytes };
+        struct checked_frame frame = { .ram = ram, .bytes = bytes, .read = read, .context = context };
         memset(frame_unlocks, 0, general_count * sizeof frame_unlocks[0]);
         rc_runtime_do_frame(&runtime, stage_unlock, checked_peek, &frame, NULL);
         if (frame.invalid) {
-            fprintf(stderr, "RA-V1: invalid NES read at 0x%08x width %u; evaluator disabled for this launch\n",
+            fprintf(stderr, "RA-V1: invalid provider read at 0x%08x width %u; evaluator disabled for this launch\n",
                     (unsigned)frame.address, (unsigned)frame.width);
             ra_lab_close();
             return;
@@ -354,6 +367,16 @@ void ra_lab_tick(const void *ram, size_t bytes) {
         popup_end = now + POPUP_MS;
         tone_sample = 1;
     }
+}
+
+void ra_lab_tick(const void *ram, size_t bytes)
+{
+    tick(ram, bytes, NULL, NULL);
+}
+
+void ra_lab_tick_mapped(ra_v1_read_callback read, void *context)
+{
+    tick(NULL, 0, read, context);
 }
 
 bool ra_lab_active(void) { return active; }
