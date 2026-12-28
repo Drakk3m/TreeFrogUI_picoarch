@@ -2637,6 +2637,27 @@ void sf3000_fb_blit(const void *src, int width, int height, int pitch) {
             pitch = PANEL_W * 2;
         }
     }
+    /* Compose before choosing the presenter. The fallback and the R36SX
+     * direct-panel path must receive the same popup pixels as HCGE. */
+    if (src != screen->pixels && ra_lab_notification() &&
+        width >= 48 && width <= 854 && height >= 40 && height <= 480 &&
+        pitch >= width * 2) {
+        static uint16_t *popup_frame;
+        static size_t popup_capacity;
+        size_t count = (size_t)width * height;
+        if (count > popup_capacity) {
+            uint16_t *next = realloc(popup_frame, count * sizeof *next);
+            if (next) { popup_frame = next; popup_capacity = count; }
+        }
+        if (count <= popup_capacity) {
+            for (int row = 0; row < height; ++row)
+                memcpy(popup_frame + (size_t)row * width,
+                    (const uint8_t *)src + (size_t)row * pitch, (size_t)width * 2);
+            ra_lab_draw(popup_frame, width, height, fontdata8x8);
+            src = popup_frame;
+            pitch = width * 2;
+        }
+    }
     /* Screenshot hotkey: SELECT (bit0) + L1 (bit10). Capture whatever's on screen
      * (game/FrogUI/menu frame), rising-edge so one shot per press. L1 picked
      * because R2/R1/L2/START/B/Y are already taken by the OnionOS hotkeys. */
@@ -2788,8 +2809,7 @@ if (sf3000_use_hwdisp) {
 
         /* FPS / overlay text: render into a copy of src (RGB565), since src
          * itself is owned by the core and may be read-only. */
-        const bool lab_popup = game_frame && ra_lab_notification();
-        if (msg[0] || lab_popup) {
+        if (msg[0]) {
             static uint16_t *compose_buf = NULL;
             static int compose_cap = 0;
             int need = width * height;
@@ -2843,7 +2863,6 @@ if (sf3000_use_hwdisp) {
                         }
                     }
                 }
-                if (lab_popup) ra_lab_draw(compose_buf, width, height, fontdata8x8);
                 if (ff_skip) return;    /* FF: drop this present to keep display 60fps */
                 /* R36SX: disp_frame hangs → direct fb0 write. SF3000: disp_frame. */
                 sf3000_hw_present_frame(compose_buf, width, height, width * 2, 1);

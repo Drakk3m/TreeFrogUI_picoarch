@@ -35,8 +35,28 @@ static bool env(unsigned command, void *value)
     return command == RETRO_ENVIRONMENT_SET_PIXEL_FORMAT ||
         command == RETRO_ENVIRONMENT_SET_MEMORY_MAPS;
 }
+static uint32_t picture;
+static bool nonblank;
+static unsigned video_width, video_height;
 static void video(const void *p, unsigned w, unsigned h, size_t pitch)
-{ (void)p; (void)w; (void)h; (void)pitch; }
+{
+    if (!p || !w || !h || pitch < w * 2) return;
+    video_width = w;
+    video_height = h;
+    uint32_t checksum = 2166136261u;
+    const uint8_t *data = p;
+    unsigned first = data[0] | data[1] << 8;
+    bool varied = false;
+    for (unsigned y = 0; y < h; ++y)
+        for (unsigned x = 0; x < w; ++x) {
+            const uint8_t *pixel = data + y * pitch + x * 2;
+            unsigned value = pixel[0] | pixel[1] << 8;
+            varied |= value != first;
+            checksum = (checksum ^ value) * 16777619u;
+        }
+    picture = checksum;
+    nonblank = varied;
+}
 static void audio(int16_t l, int16_t r) { (void)l; (void)r; }
 static size_t batch(const int16_t *p, size_t n) { (void)p; return n; }
 static void poll(void) {}
@@ -102,13 +122,18 @@ int main(int argc, char **argv)
     printf("whole-launch retained heap delta=%d bytes\n", mallinfo().uordblks - heap_before);
     printf("launch evaluator active=%d\n", ra_lab_active());
     advance(125);
+    const uint32_t before_input = picture;
+    const bool mapped_probe = !strcmp(mode, "mapped") || !strcmp(mode, "baseline");
+    if (mapped_probe) assert(nonblank);
     size_t size = current_core.retro_serialize_size();
     void *before = malloc(size);
     assert(before && current_core.retro_serialize(before, size));
     if (!strcmp(mode, "empty")) goto complete;
     for (unsigned i = 0; i < 10; ++i) press(RETRO_DEVICE_ID_JOYPAD_A);
+    if (mapped_probe) { assert(nonblank && picture != before_input); puts("PASS probe ready and action screens"); }
     if (ra_lab_notification()) {
         static uint16_t pixels[256 * 240];
+        int popup_width = video_width <= 256 ? (int)video_width : 256;
         static unsigned char font[1024];
         memset(font, 0xff, sizeof font);
         bool audible = false;
@@ -120,7 +145,7 @@ int main(int argc, char **argv)
         }
         struct timespec delay = {.tv_nsec = 250000000L};
         nanosleep(&delay, NULL);
-        ra_lab_draw(pixels, 256, 240, font);
+        ra_lab_draw(pixels, popup_width, video_height <= 240 ? (int)video_height : 240, font);
         unsigned drawn = 0;
         for (unsigned i = 0; i < sizeof pixels / sizeof pixels[0]; ++i) drawn += pixels[i] != 0;
         assert(audible && drawn);

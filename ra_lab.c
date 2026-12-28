@@ -398,7 +398,7 @@ static void text(uint16_t *pixels, int width, int x, int y,
 }
 
 void ra_lab_draw(uint16_t *pixels, int width, int height, const unsigned char *font) {
-    if (!ra_lab_notification() || width < 212 || height < 40) return;
+    if (!ra_lab_notification() || width < 48 || height < 40) return;
     unsigned index = queue[head];
     bool saved = general ? general_durable[index] : (durable & (1u << index)) != 0;
     enum ra_v1_event_state status = saved ? RA_V1_EVENT_DURABLE : RA_V1_EVENT_PENDING;

@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 from zipfile import ZipFile
+from ra_probe_screens import gb_screen, gba_screen
 
 qemu, sysroot, work, cores, probes, reference = map(Path, sys.argv[1:])
 card = work / 'sd'
@@ -31,19 +32,11 @@ def write(path, data):
 def cartridge(platform):
     rom = bytearray((probes / ('probe.' + platform)).read_bytes())
     if platform in ('gb', 'gbc'):
-        # Poll active-low A and write an unlock marker in WRAM only on A.
-        end = rom.index(bytes.fromhex('18fe'), 0x150)
-        program = bytes.fromhex('3e10e000f000f000e60120f83e01ea05c018fe')
-        rom[end:end + len(program)] = program
+        gb_screen(rom, platform)
         rom[0x14e:0x150] = b'\0\0'
         struct.pack_into('>H', rom, 0x14e, sum(rom) & 65535)
     else:
-        # Branch out of the K10 marker loop. Poll KEYINPUT and set IWRAM+4.
-        struct.pack_into('<I', rom, 0xfc, 0xea0000bf)
-        code = (0xe59f0020, 0xe1d010b0, 0xe3110001, 0x1afffffc,
-                0xe59f0014, 0xe3a01001, 0xe5c01000, 0xeafffffe,
-                0, 0, 0x04000130, 0x03000004)
-        struct.pack_into('<12I', rom, 0x400, *code)
+        gba_screen(rom)
     return rom
 
 
@@ -63,7 +56,7 @@ for platform, console, core, condition in (
 ):
     ext = platform
     physical = 'gbav' if console == 5 else platform
-    locator = f'roms/{physical}/RA-Controller-Probe.{ext}'
+    locator = f'roms/{physical}/RA-Visible-Probe.{ext}'
     rom = cartridge(platform)
     write(card / locator, rom)
     game = f'74bdc460-25c2-478c-b729-16aad09d000{console}'
@@ -71,16 +64,16 @@ for platform, console, core, condition in (
     key = digest(encoded(content)) + '.json'
     namespace = 'diagnostic.r36sx-provider'
     name = platform + '-controller'
-    achievement_set = {'namespace': namespace, 'set_id': name, 'revision': 1}
+    achievement_set = {'namespace': namespace, 'set_id': name, 'revision': 2}
     definition = {'set': achievement_set, 'game_id': game, 'content': content,
                   'authorization': {'mode': 'original-local', 'license': 'CC0-1.0', 'provenance': 'RA-K10 probe with controller gate'},
                   'requires': {'provider': 'rcheevos', 'features': []},
                   'achievements': [{'id': 'press-a', 'condition': condition}]}
-    write(base / 'definitions/v1' / namespace / name / '1' / key,
+    write(base / 'definitions/v1' / namespace / name / '2' / key,
           encoded({'kind': 'definition', 'version': 1, 'payload': definition, 'sha256': digest(encoded(definition))}))
     write(base / 'identities/v1' / game / key, encoded({'kind': 'identity', 'version': 1, 'payload':
           {'game_id': game, 'content': content, 'platform': platform, 'rom_path': locator}}))
-    write(base / 'metadata/v1' / game / namespace / name / '1.json', encoded({'kind': 'metadata',
+    write(base / 'metadata/v1' / game / namespace / name / '2.json', encoded({'kind': 'metadata',
           'version': 1, 'payload': {'set': achievement_set, 'game_id': game, 'source': 'original-local',
           'metadata_only': True, 'achievements': [{'id': 'press-a', 'title': 'Controller probe',
               'description': 'Press A with the expected RAM banks mapped.', 'points': 1, 'badge_sha256': badge}]}}))

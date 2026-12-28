@@ -807,6 +807,24 @@ static bool pa_environment(unsigned cmd, void *data) {
 	return true;
 }
 
+#ifdef PLATFORM_SF3000
+/* Libretro NULL frames reuse the previous picture. Keep a bounded owned
+ * copy while RA is active so the frontend can animate over those frames. */
+static uint8_t *ra_video_frame;
+static size_t ra_video_capacity, ra_video_pitch;
+static unsigned ra_video_width, ra_video_height;
+static bool ra_video_popup;
+
+static void ra_video_reset(void)
+{
+    free(ra_video_frame);
+    ra_video_frame = NULL;
+    ra_video_capacity = 0;
+    ra_video_width = 0;
+    ra_video_popup = false;
+}
+#endif
+
 static void pa_video_refresh(const void *data, unsigned width, unsigned height, size_t pitch) {
 	static unsigned profile_frames;
 	static int profile_limit = -1;
@@ -822,6 +840,34 @@ static void pa_video_refresh(const void *data, unsigned width, unsigned height, 
 		}
 		++sf_refresh_n;
 	#endif
+#ifdef PLATFORM_SF3000
+    const bool popup = ra_lab_notification();
+    if (data) {
+        ra_video_width = 0;
+        if (ra_lab_active() && width && width <= 640 && height && height <= 480) {
+            const size_t row = (size_t)width *
+                (current_pixel_format == RETRO_PIXEL_FORMAT_XRGB8888 ? 4 : 2);
+            size_t needed = row * height;
+            if (needed > ra_video_capacity) {
+                uint8_t *next = realloc(ra_video_frame, needed);
+                if (next) { ra_video_frame = next; ra_video_capacity = needed; }
+            }
+            if (pitch >= row && needed <= ra_video_capacity) {
+                for (unsigned y = 0; y < height; ++y)
+                    memcpy(ra_video_frame + y * row, (const uint8_t *)data + y * pitch, row);
+                ra_video_width = width;
+                ra_video_height = height;
+                ra_video_pitch = row;
+            }
+        }
+    } else if ((popup || ra_video_popup) && ra_video_width) {
+        data = ra_video_frame;
+        width = ra_video_width;
+        height = ra_video_height;
+        pitch = ra_video_pitch;
+    }
+    ra_video_popup = popup;
+#endif
 	if (data && !should_quit) {
 		pa_track_render();
 		plat_video_process(data, width, height, pitch);
@@ -1265,6 +1311,9 @@ void core_apply_cheats(struct cheats *cheats) {
 
 void core_unload_content(void) {
     ra_perf_report();
+#ifdef PLATFORM_SF3000
+    ra_video_reset();
+#endif
 	ra_lab_close();
 	sram_write();
 
