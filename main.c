@@ -964,10 +964,12 @@ static void rewind_capture(void) {
 
 static int rewind_back(void) {
 	if (!g_rw_buf || g_rw_count <= 1) return 0;
-	g_rw_head = (g_rw_head - 1 + g_rw_cap) % g_rw_cap;   /* drop newest */
+	int head = (g_rw_head - 1 + g_rw_cap) % g_rw_cap;   /* drop newest */
+	int slot = (head - 1 + g_rw_cap) % g_rw_cap;        /* now-newest */
+	if (!core_restore_state(g_rw_buf + (size_t)slot * g_rw_ssize, g_rw_ssize))
+		return 0;
+	g_rw_head = head;
 	g_rw_count--;
-	int slot = (g_rw_head - 1 + g_rw_cap) % g_rw_cap;    /* now-newest */
-	current_core.retro_unserialize(g_rw_buf + (size_t)slot * g_rw_ssize, g_rw_ssize);
 	return 1;
 }
 
@@ -1198,8 +1200,7 @@ int main(int argc, char **argv) {
 		core_frame_time_tick();
 #ifdef PLATFORM_SF3000
 		if (g_rw_buf && rewind_held() && rewind_back()) {
-			ra_lab_discontinuity();
-			current_core.retro_run();          /* render restored frame */
+			core_render_rewind_frame();
 		} else {
 			static int rw_fc = 0;
 			#ifdef PLATFORM_SF3000
@@ -1208,10 +1209,7 @@ int main(int argc, char **argv) {
 				DBG("DBG retro_run begin pid=%d n=%u core=%s quit=%d\n", getpid(), sf_run_n + 1, core_name, should_quit);
 			++sf_run_n;
 			#endif
-			current_core.retro_run();
-			if (ra_lab_active())
-				ra_lab_tick(current_core.retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM),
-				            current_core.retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM));
+			core_run_forward_frame();
 			/* capture every REWIND_INTERVAL frames — per-frame serialize is too
 			 * heavy (chops audio) and drains the ring too fast. */
 			if (g_rw_buf && (++rw_fc % REWIND_INTERVAL) == 0)
